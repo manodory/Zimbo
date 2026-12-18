@@ -1,0 +1,51 @@
+import os
+import tempfile
+import unittest
+
+from extract_subs import read_ass, read_srt, write_ass, write_srt
+
+
+class SubtitleFormatTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_srt_round_trip_preserves_multiline_text_and_timing(self):
+        path = os.path.join(self.temp_dir.name, "sample.srt")
+        entries = [(1.234, 2.678, "שלום,\nעולם")]
+
+        write_srt(path, entries)
+
+        self.assertEqual(read_srt(path), [(1.234, 2.678, "שלום,\nעולם")])
+
+    def test_srt_reader_accepts_utf8_bom(self):
+        path = os.path.join(self.temp_dir.name, "bom.srt")
+        with open(path, "w", encoding="utf-8-sig") as handle:
+            handle.write("1\n00:00:01,000 --> 00:00:02,000\nשלום\n")
+
+        self.assertEqual(read_srt(path), [(1.0, 2.0, "שלום")])
+
+    def test_ass_round_trip_preserves_commas_multiline_text_and_timing(self):
+        path = os.path.join(self.temp_dir.name, "sample.ass")
+        entries = [(1.23, 2.67, "שלום,\nעולם")]
+
+        write_ass(path, entries)
+
+        self.assertEqual(read_ass(path), [(1.23, 2.67, "שלום,\nעולם")])
+
+    def test_ass_reader_strips_style_tags_and_reads_ass_line_breaks(self):
+        path = os.path.join(self.temp_dir.name, "styled.ass")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "[Events]\n"
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}שלום\\Nעולם{\\i0}\n"
+            )
+
+        self.assertEqual(read_ass(path), [(1.0, 2.0, "שלום\nעולם")])
+
+
+if __name__ == "__main__":
+    unittest.main()
