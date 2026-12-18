@@ -73,6 +73,26 @@ white, outlined, bottom-centered style. Existing outputs are skipped by
 default; checking **Create a new version** preserves them and generates the
 next available version number.
 
+### Paired subtitle editors
+
+The maximized main window keeps the OCR controls on the left and shows two
+subtitle grids on the right. **Generated subtitle** is read-only. The
+**_fixed subtitle** grid is editable for caption text and start/end times;
+edits are saved to a sibling file named `<generated-name>_fixed.srt` or
+`<generated-name>_fixed.ass`, never to the generated OCR output.
+The editor prefers the selected subtitle format, but displays the other
+format when that is the only existing output; the displayed file path shows
+which format is open.
+
+The `_fixed` file is created from the first available OCR output and updated
+as OCR checkpoints add cues. Existing manual corrections are kept; newly
+recognized cues are appended. Cue timing can differ between the panes if OCR
+later merges duplicate cues, so use the timestamps when comparing those
+rows. Changes made to `_fixed` in another app trigger a reload prompt when
+you return focus to the OCR window. Choose **Yes** to reload, or **No** to
+keep the current view; saving after choosing No asks before replacing the
+external edits.
+
 ### OCR Options
 
 | Option | Meaning |

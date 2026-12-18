@@ -104,9 +104,10 @@ Load-ApiConfig
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Subtitle OCR Extract - Batch Toolkit"
-$form.Size = New-Object System.Drawing.Size(820, 945)
-$form.MinimumSize = New-Object System.Drawing.Size(700, 805)
+$form.Size = New-Object System.Drawing.Size(1600, 900)
+$form.MinimumSize = New-Object System.Drawing.Size(1320, 800)
 $form.StartPosition = "CenterScreen"
+$form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
 
 $toolTip = New-Object System.Windows.Forms.ToolTip
 
@@ -663,7 +664,10 @@ $txtLog.ReadOnly = $true
 $txtLog.Font = New-Object System.Drawing.Font("Consolas", 9)
 $txtLog.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 
-$form.Controls.AddRange(@(
+$leftPanel = New-Object System.Windows.Forms.Panel
+$leftPanel.Dock = "Fill"
+$leftPanel.AutoScroll = $true
+$leftPanel.Controls.AddRange(@(
         $lblBase, $txtBase, $btnBrowseBase, $lblHint,
         $lblList, $listVideos,
         $btnRefresh, $btnSelectAll, $btnSelectNone, $btnSelectMissing, $btnPickCrop,
@@ -671,6 +675,145 @@ $form.Controls.AddRange(@(
         $btnRun, $btnStop, $btnClearLog, $lblStatus, $lblStage, $progressBatch, $txtLog
     ))
 
+$splitMain = New-Object System.Windows.Forms.SplitContainer
+$splitMain.Dock = "Fill"
+$splitMain.Orientation = [System.Windows.Forms.Orientation]::Vertical
+$splitMain.FixedPanel = [System.Windows.Forms.FixedPanel]::Panel1
+$splitMain.SplitterWidth = 6
+$splitMain.Panel1.Controls.Add($leftPanel)
+
+$editorColumns = New-Object System.Windows.Forms.TableLayoutPanel
+$editorColumns.Dock = "Fill"
+$editorColumns.ColumnCount = 2
+$editorColumns.RowCount = 1
+$editorColumns.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+$editorColumns.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+$splitMain.Panel2.Controls.Add($editorColumns)
+
+$generatedPane = New-Object System.Windows.Forms.TableLayoutPanel
+$generatedPane.Dock = "Fill"
+$generatedPane.ColumnCount = 1
+$generatedPane.RowCount = 3
+$generatedPane.Padding = New-Object System.Windows.Forms.Padding(5)
+[void]$generatedPane.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
+[void]$generatedPane.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 34)))
+[void]$generatedPane.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+
+$lblGeneratedTitle = New-Object System.Windows.Forms.Label
+$lblGeneratedTitle.Text = "Generated subtitle — read-only"
+$lblGeneratedTitle.Dock = "Fill"
+$lblGeneratedTitle.Font = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Bold)
+$lblGeneratedTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$lblGeneratedPath = New-Object System.Windows.Forms.Label
+$lblGeneratedPath.Text = "Select a video to view its subtitle."
+$lblGeneratedPath.Dock = "Fill"
+$lblGeneratedPath.AutoEllipsis = $true
+$lblGeneratedPath.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$gridGenerated = New-Object System.Windows.Forms.DataGridView
+$gridGenerated.Dock = "Fill"
+$gridGenerated.ReadOnly = $true
+$gridGenerated.AllowUserToAddRows = $false
+$gridGenerated.AllowUserToDeleteRows = $false
+$gridGenerated.AllowUserToResizeRows = $true
+$gridGenerated.RowHeadersVisible = $false
+$gridGenerated.SelectionMode = "FullRowSelect"
+$gridGenerated.MultiSelect = $false
+$gridGenerated.AutoSizeRowsMode = "DisplayedCellsExceptHeaders"
+$gridGenerated.DefaultCellStyle.WrapMode = "True"
+$gridGenerated.RowTemplate.Height = 62
+$gridGenerated.BackgroundColor = [System.Drawing.SystemColors]::Window
+$gridGenerated.Columns.Add((New-Object System.Windows.Forms.DataGridViewTextBoxColumn -Property @{
+            Name = "Cue"; HeaderText = "#"; Width = 42; ReadOnly = $true; SortMode = "NotSortable"
+        })) | Out-Null
+$gridGenerated.Columns.Add((New-Object System.Windows.Forms.DataGridViewTextBoxColumn -Property @{
+            Name = "Start"; HeaderText = "Start"; Width = 86; ReadOnly = $true; SortMode = "NotSortable"
+        })) | Out-Null
+$gridGenerated.Columns.Add((New-Object System.Windows.Forms.DataGridViewTextBoxColumn -Property @{
+            Name = "End"; HeaderText = "End"; Width = 86; ReadOnly = $true; SortMode = "NotSortable"
+        })) | Out-Null
+$generatedCaptionColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+$generatedCaptionColumn.Name = "Caption"
+$generatedCaptionColumn.HeaderText = "Caption"
+$generatedCaptionColumn.ReadOnly = $true
+$generatedCaptionColumn.SortMode = "NotSortable"
+$generatedCaptionColumn.AutoSizeMode = "Fill"
+[void]$gridGenerated.Columns.Add($generatedCaptionColumn)
+$generatedPane.Controls.Add($lblGeneratedTitle, 0, 0)
+$generatedPane.Controls.Add($lblGeneratedPath, 0, 1)
+$generatedPane.Controls.Add($gridGenerated, 0, 2)
+[void]$editorColumns.Controls.Add($generatedPane, 0, 0)
+
+$fixedPane = New-Object System.Windows.Forms.TableLayoutPanel
+$fixedPane.Dock = "Fill"
+$fixedPane.ColumnCount = 1
+$fixedPane.RowCount = 3
+$fixedPane.Padding = New-Object System.Windows.Forms.Padding(5)
+[void]$fixedPane.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
+[void]$fixedPane.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 34)))
+[void]$fixedPane.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+
+$lblFixedTitle = New-Object System.Windows.Forms.Label
+$lblFixedTitle.Text = "_fixed subtitle — editable"
+$lblFixedTitle.Dock = "Fill"
+$lblFixedTitle.Font = New-Object System.Drawing.Font($form.Font, [System.Drawing.FontStyle]::Bold)
+$lblFixedTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$fixedToolbar = New-Object System.Windows.Forms.FlowLayoutPanel
+$fixedToolbar.Dock = "Fill"
+$fixedToolbar.WrapContents = $false
+$fixedToolbar.AutoScroll = $true
+$fixedToolbar.FlowDirection = "LeftToRight"
+$lblFixedPath = New-Object System.Windows.Forms.Label
+$lblFixedPath.Text = "Select a video to view its fixed subtitle."
+$lblFixedPath.AutoEllipsis = $true
+$lblFixedPath.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$lblFixedPath.Width = 180
+$btnSaveFixed = New-Object System.Windows.Forms.Button
+$btnSaveFixed.Text = "Save"
+$btnSaveFixed.Size = New-Object System.Drawing.Size(56, 26)
+$btnReloadFixed = New-Object System.Windows.Forms.Button
+$btnReloadFixed.Text = "Reload"
+$btnReloadFixed.Size = New-Object System.Drawing.Size(64, 26)
+$lblFixedStatus = New-Object System.Windows.Forms.Label
+$lblFixedStatus.Text = "Edits save only to _fixed."
+$lblFixedStatus.AutoEllipsis = $true
+$lblFixedStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$lblFixedStatus.Width = 210
+$fixedToolbar.Controls.AddRange(@($lblFixedPath, $btnSaveFixed, $btnReloadFixed, $lblFixedStatus))
+$gridFixed = New-Object System.Windows.Forms.DataGridView
+$gridFixed.Dock = "Fill"
+$gridFixed.ReadOnly = $true
+$gridFixed.AllowUserToAddRows = $false
+$gridFixed.AllowUserToDeleteRows = $false
+$gridFixed.AllowUserToResizeRows = $true
+$gridFixed.RowHeadersVisible = $false
+$gridFixed.SelectionMode = "FullRowSelect"
+$gridFixed.MultiSelect = $false
+$gridFixed.AutoSizeRowsMode = "DisplayedCellsExceptHeaders"
+$gridFixed.DefaultCellStyle.WrapMode = "True"
+$gridFixed.RowTemplate.Height = 62
+$gridFixed.BackgroundColor = [System.Drawing.SystemColors]::Window
+$gridFixed.Columns.Add((New-Object System.Windows.Forms.DataGridViewTextBoxColumn -Property @{
+            Name = "Cue"; HeaderText = "#"; Width = 42; ReadOnly = $true; SortMode = "NotSortable"
+        })) | Out-Null
+$gridFixed.Columns.Add((New-Object System.Windows.Forms.DataGridViewTextBoxColumn -Property @{
+            Name = "Start"; HeaderText = "Start"; Width = 86; ReadOnly = $false; SortMode = "NotSortable"
+        })) | Out-Null
+$gridFixed.Columns.Add((New-Object System.Windows.Forms.DataGridViewTextBoxColumn -Property @{
+            Name = "End"; HeaderText = "End"; Width = 86; ReadOnly = $false; SortMode = "NotSortable"
+        })) | Out-Null
+$fixedCaptionColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+$fixedCaptionColumn.Name = "Caption"
+$fixedCaptionColumn.HeaderText = "Caption"
+$fixedCaptionColumn.ReadOnly = $false
+$fixedCaptionColumn.SortMode = "NotSortable"
+$fixedCaptionColumn.AutoSizeMode = "Fill"
+[void]$gridFixed.Columns.Add($fixedCaptionColumn)
+$fixedPane.Controls.Add($lblFixedTitle, 0, 0)
+$fixedPane.Controls.Add($fixedToolbar, 0, 1)
+$fixedPane.Controls.Add($gridFixed, 0, 2)
+[void]$editorColumns.Controls.Add($fixedPane, 1, 0)
+
+$form.Controls.Add($splitMain)
 # ---------------------------------------------------------------------
 # Folder helpers
 # ---------------------------------------------------------------------
@@ -720,38 +863,456 @@ function Get-NextVersionedFolder {
     return Join-Path $ParentFolder ("{0}_v{1:D3}" -f $BaseName, $next)
 }
 
-function Update-VideoList {
-    $listVideos.Items.Clear()
+$script:SubtitleEditorScript = Join-Path $ScriptRoot "subtitle_editor_io.py"
+$script:editorGeneratedPath = $null
+$script:editorFixedPath = $null
+$script:editorGeneratedFingerprint = $null
+$script:lastFixedHash = $null
+$script:externalChangeHash = $null
+$script:promptedExternalChangeHash = $null
+$script:fixedExternalConflict = $false
+$script:editorLoaded = $false
+$script:editorUpdateInProgress = $false
+$script:updatingVideoList = $false
+$script:runOutputPaths = @{}
+$script:lastEditorError = $null
+
+function Invoke-SubtitleEditorIo {
+    param([string[]]$Arguments)
+    $result = & $PythonExe $script:SubtitleEditorScript @Arguments 2>&1
+    $exitCode = $LASTEXITCODE
+    $json = ($result | Out-String).Trim()
+    if ($exitCode -ne 0) {
+        throw "Subtitle editor helper failed: $json"
+    }
+    if (-not $json) {
+        throw "Subtitle editor helper returned no data."
+    }
+    return $json | ConvertFrom-Json
+}
+
+function Get-EditorPathFingerprint {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    $file = Get-Item -LiteralPath $Path
+    return "$($file.Length)|$($file.LastWriteTimeUtc.Ticks)"
+}
+
+function Get-EditorFileHash {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Get-LatestEditorOutputPath {
+    param([string]$Folder, [string]$BaseName, [string]$Format)
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return $null }
+    $pattern = '^' + [regex]::Escape($BaseName) + '_v\d+\.' + [regex]::Escape($Format) + '$'
+    $versions = @(Get-ChildItem -LiteralPath $Folder -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $pattern } |
+        Sort-Object { [int]([regex]::Match($_.BaseName, '_v(\d+)$').Groups[1].Value) })
+    if ($versions.Count -gt 0) { return $versions[-1].FullName }
+    $legacy = Join-Path $Folder "$BaseName.$Format"
+    if (Test-Path -LiteralPath $legacy -PathType Leaf) { return $legacy }
+    return $null
+}
+
+function Get-NextEditorOutputPath {
+    param([string]$Folder, [string]$BaseName, [string]$Format)
+    $pattern = '^' + [regex]::Escape($BaseName) + '_v(\d+)\.' + [regex]::Escape($Format) + '$'
+    $latest = @(Get-ChildItem -LiteralPath $Folder -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $pattern } |
+        Sort-Object { [int]([regex]::Match($_.Name, $pattern).Groups[1].Value) })
+    $next = 1
+    if ($latest.Count -gt 0) {
+        $next = [int]([regex]::Match($latest[-1].Name, $pattern).Groups[1].Value) + 1
+    }
+    return Join-Path $Folder ("{0}_v{1:D3}.{2}" -f $BaseName, $next, $Format)
+}
+
+function Get-EditorGeneratedPathForVideo {
+    param($VideoItem)
+    if (-not $VideoItem) { return $null }
+    $videoPath = [string]$VideoItem.Tag
+    if (-not $videoPath) { return $null }
+    if ($script:runOutputPaths.ContainsKey($VideoItem.Text)) {
+        return $script:runOutputPaths[$VideoItem.Text]
+    }
     $base = $txtBase.Text.Trim('"').Trim()
-    if (-not $base -or -not (Test-Path $base)) { return }
+    if (-not $base) { return $null }
     $folders = Get-ProjectFolders -Base $base
-    if (-not $txtTrainingDataDir.Text.Trim()) {
-        $txtTrainingDataDir.Text = Join-Path $base "training_data"
+    $outputFolder = Get-EffectiveOutputFolder -VideoDir (Split-Path -Parent $videoPath) -Folders $folders
+    $format = ([string]$cmbOutputFormat.SelectedItem).ToLowerInvariant()
+    $baseName = [IO.Path]::GetFileNameWithoutExtension($videoPath)
+    $outputPath = Get-LatestEditorOutputPath -Folder $outputFolder -BaseName $baseName -Format $format
+    if ($outputPath) { return $outputPath }
+
+    $subtitleFile = Get-LatestSubtitleFile -Folder $outputFolder -BaseName $baseName -PreferredFormat $format
+    if ($subtitleFile) { return $subtitleFile.FullName }
+    return $null
+}
+
+function Set-SubtitleGridEntries {
+    param(
+        [System.Windows.Forms.DataGridView]$Grid,
+        [object[]]$Entries
+    )
+    $topRow = 0
+    if ($Grid.Rows.Count -gt 0 -and $Grid.IsHandleCreated) {
+        $topRow = [Math]::Max(0, $Grid.FirstDisplayedScrollingRowIndex)
     }
-    if (-not (Test-Path $folders.Videos)) { return }
-
-    $videos = Get-ChildItem -Path $folders.Videos -File |
-        Where-Object { $VideoExtensions -contains $_.Extension.ToLower() } |
-        Sort-Object Name
-
-    foreach ($v in $videos) {
-        $hasCrop = Test-Path (Join-Path $folders.Crops "$($v.BaseName).txt")
-        $outFolder = Get-EffectiveOutputFolder -VideoDir $v.DirectoryName -Folders $folders
-        $format = ([string]$cmbOutputFormat.SelectedItem).ToLowerInvariant()
-        $versionPattern = '^' + [regex]::Escape($v.BaseName) + '_v\d+\.' + [regex]::Escape($format) + '$'
-        $hasSubtitle = (Test-Path -LiteralPath (Join-Path $outFolder "$($v.BaseName).$format")) -or
-            (@(Get-ChildItem -LiteralPath $outFolder -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match $versionPattern }).Count -gt 0)
-        $hasLog = Test-Path (Join-Path $folders.Logs "$($v.BaseName).log")
-
-        $item = New-Object System.Windows.Forms.ListViewItem($v.Name)
-        $item.SubItems.Add($(if ($hasCrop) { "Yes" } else { "No" })) | Out-Null
-        $item.SubItems.Add($(if ($hasSubtitle) { "Yes" } else { "No" })) | Out-Null
-        $item.SubItems.Add($(if ($hasLog) { "Yes" } else { "No" })) | Out-Null
-        $item.Tag = $v.FullName
-        $item.Checked = -not $hasSubtitle
-        $listVideos.Items.Add($item) | Out-Null
+    $Grid.SuspendLayout()
+    try {
+        $Grid.Rows.Clear()
+        for ($i = 0; $i -lt $Entries.Count; $i++) {
+            $entry = $Entries[$i]
+            [void]$Grid.Rows.Add(
+                ($i + 1),
+                [string]$entry.start,
+                [string]$entry.end,
+                [string]$entry.text
+            )
+        }
+        if ($Grid.Rows.Count -gt 0 -and $Grid.IsHandleCreated) {
+            $Grid.FirstDisplayedScrollingRowIndex = [Math]::Min($topRow, $Grid.Rows.Count - 1)
+        }
     }
+    finally {
+        $Grid.ResumeLayout()
+    }
+}
+
+function Get-FixedGridEntries {
+    $entries = @()
+    foreach ($row in $gridFixed.Rows) {
+        $entries += [pscustomobject]@{
+            start = [string]$row.Cells["Start"].Value
+            end   = [string]$row.Cells["End"].Value
+            text  = [string]$row.Cells["Caption"].Value
+        }
+    }
+    return ,$entries
+}
+
+function Update-SubtitleEditor {
+    if ($script:editorUpdateInProgress) { return }
+    $script:editorUpdateInProgress = $true
+    try {
+        $selectedVideo = $null
+        if ($listVideos.SelectedItems.Count -gt 0) { $selectedVideo = $listVideos.SelectedItems[0] }
+        if (-not $selectedVideo) {
+            $script:editorGeneratedPath = $null
+            $script:editorFixedPath = $null
+            $script:editorGeneratedFingerprint = $null
+            $script:lastFixedHash = $null
+            $script:externalChangeHash = $null
+            $script:promptedExternalChangeHash = $null
+            $script:fixedExternalConflict = $false
+            $script:editorLoaded = $false
+            $gridFixed.ReadOnly = $true
+            $lblGeneratedPath.Text = "Select a video to view its subtitle."
+            $lblFixedPath.Text = "Select a video to view its fixed subtitle."
+            $lblFixedStatus.Text = "No video selected."
+            Set-SubtitleGridEntries -Grid $gridGenerated -Entries @()
+            Set-SubtitleGridEntries -Grid $gridFixed -Entries @()
+            $btnSaveFixed.Enabled = $false
+            $btnReloadFixed.Enabled = $false
+            return
+        }
+
+        $generatedPath = Get-EditorGeneratedPathForVideo -VideoItem $selectedVideo
+        $fixedPath = $null
+        if ($generatedPath) {
+            $file = Get-Item -LiteralPath $generatedPath -ErrorAction SilentlyContinue
+            if ($file) {
+                $fixedPath = Join-Path $file.DirectoryName ($file.BaseName + "_fixed" + $file.Extension)
+            }
+        }
+
+        if ($generatedPath -ne $script:editorGeneratedPath) {
+            $script:editorGeneratedPath = $generatedPath
+            $script:editorFixedPath = $fixedPath
+            $script:editorGeneratedFingerprint = $null
+            $script:lastFixedHash = $null
+            $script:externalChangeHash = $null
+            $script:promptedExternalChangeHash = $null
+            $script:fixedExternalConflict = $false
+            $script:editorLoaded = $false
+            $gridFixed.ReadOnly = $true
+            Set-SubtitleGridEntries -Grid $gridGenerated -Entries @()
+            Set-SubtitleGridEntries -Grid $gridFixed -Entries @()
+        }
+
+        if (-not $generatedPath) {
+            $lblGeneratedPath.Text = "No subtitle output yet for $($selectedVideo.Text)."
+            $lblFixedPath.Text = ""
+            $lblFixedStatus.Text = "Run OCR to create the subtitle."
+            $btnSaveFixed.Enabled = $false
+            $btnReloadFixed.Enabled = $false
+            return
+        }
+
+        $lblGeneratedPath.Text = $generatedPath
+        if ($fixedPath) { $lblFixedPath.Text = $fixedPath }
+        else { $lblFixedPath.Text = "The _fixed file will be created when OCR output appears." }
+
+        if (-not (Test-Path -LiteralPath $generatedPath -PathType Leaf)) {
+            $lblFixedStatus.Text = "Waiting for OCR output..."
+            $btnSaveFixed.Enabled = $false
+            $btnReloadFixed.Enabled = $false
+            return
+        }
+        if ($gridFixed.IsCurrentCellInEditMode) { return }
+
+        $fingerprint = Get-EditorPathFingerprint -Path $generatedPath
+        if (-not $script:editorLoaded -or $fingerprint -ne $script:editorGeneratedFingerprint) {
+            $generatedDoc = Invoke-SubtitleEditorIo -Arguments @("read", $generatedPath)
+            $script:editorFixedPath = $fixedPath
+            $syncResult = Invoke-SubtitleEditorIo -Arguments @("sync", $generatedPath, $fixedPath)
+            $script:lastFixedHash = Get-EditorFileHash -Path $fixedPath
+            $script:externalChangeHash = $null
+            $script:promptedExternalChangeHash = $null
+            $script:fixedExternalConflict = $false
+            $script:editorGeneratedFingerprint = $fingerprint
+            $script:editorLoaded = $true
+            $gridFixed.ReadOnly = $false
+            Set-SubtitleGridEntries -Grid $gridGenerated -Entries @($generatedDoc.entries)
+            Set-SubtitleGridEntries -Grid $gridFixed -Entries @($syncResult.entries)
+            $lblFixedPath.Text = $fixedPath
+            if ($syncResult.created) {
+                $lblFixedStatus.Text = "Created from OCR output. Edit and save only in this _fixed pane."
+            }
+            elseif ([int]$syncResult.added -gt 0) {
+                $lblFixedStatus.Text = "Added $($syncResult.added) new cue(s); existing _fixed edits were preserved."
+            }
+            else {
+                $lblFixedStatus.Text = "Edits are saved only to the _fixed file."
+            }
+            $btnSaveFixed.Enabled = $true
+            $btnReloadFixed.Enabled = $true
+        }
+        elseif ($script:editorFixedPath -and (Test-Path -LiteralPath $script:editorFixedPath -PathType Leaf)) {
+            $diskHash = Get-EditorFileHash -Path $script:editorFixedPath
+            if ($script:lastFixedHash -and $diskHash -ne $script:lastFixedHash) {
+                $script:fixedExternalConflict = $true
+                $script:externalChangeHash = $diskHash
+                if ($script:promptedExternalChangeHash -eq $diskHash) {
+                    $lblFixedStatus.Text = "External changes not loaded. Use Reload to review them."
+                }
+                else {
+                    $lblFixedStatus.Text = "External _fixed changes detected; return to this window to reload."
+                }
+            }
+        }
+    }
+    catch {
+        $message = $_.Exception.Message
+        if ($message -ne $script:lastEditorError) {
+            Append-Log ("Subtitle editor: $message`r`n")
+            $script:lastEditorError = $message
+        }
+        $lblFixedStatus.Text = "Subtitle editor could not refresh; see the log."
+    }
+    finally {
+        $script:editorUpdateInProgress = $false
+    }
+}
+
+function Save-EditorFixed {
+    if ($script:savingFixed) { return }
+    if (-not $script:editorFixedPath -or -not (Test-Path -LiteralPath $script:editorFixedPath -PathType Leaf)) {
+        [System.Windows.Forms.MessageBox]::Show("There is no _fixed subtitle file to save yet.", "Subtitle OCR Extract", "OK", "Information") | Out-Null
+        return
+    }
+    $script:savingFixed = $true
+    $tempPath = $null
+    try {
+        if ($gridFixed.IsCurrentCellInEditMode) { [void]$gridFixed.EndEdit() }
+        $currentHash = Get-EditorFileHash -Path $script:editorFixedPath
+        if (($script:fixedExternalConflict -or ($script:lastFixedHash -and $currentHash -ne $script:lastFixedHash))) {
+            $choice = [System.Windows.Forms.MessageBox]::Show(
+                "The _fixed file has changed outside this window. Saving now will replace those disk changes with the current editor contents. Continue?",
+                "External _fixed changes",
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Warning
+            )
+            if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) {
+                $script:fixedExternalConflict = $true
+                return
+            }
+        }
+
+        $entries = Get-FixedGridEntries
+        $tempPath = [IO.Path]::GetTempFileName()
+        $json = ConvertTo-Json -InputObject @($entries) -Depth 5
+        [IO.File]::WriteAllText($tempPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        [void](Invoke-SubtitleEditorIo -Arguments @(
+                "write", $script:editorFixedPath, $tempPath, "--expected-sha256", $currentHash
+            ))
+        $script:lastFixedHash = Get-EditorFileHash -Path $script:editorFixedPath
+        $script:externalChangeHash = $null
+        $script:promptedExternalChangeHash = $null
+        $script:fixedExternalConflict = $false
+        $script:lastEditorError = $null
+        $lblFixedStatus.Text = "Saved to the _fixed file."
+    }
+    catch {
+        $lblFixedStatus.Text = "Save failed; see the error message."
+        [System.Windows.Forms.MessageBox]::Show(
+            "Could not save the _fixed subtitle:`r`n$($_.Exception.Message)",
+            "Subtitle OCR Extract",
+            "OK",
+            "Error"
+        ) | Out-Null
+    }
+    finally {
+        if ($tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+        $script:savingFixed = $false
+    }
+}
+
+function Reload-EditorFixed {
+    if (-not $script:editorFixedPath -or -not (Test-Path -LiteralPath $script:editorFixedPath -PathType Leaf)) {
+        return
+    }
+    $script:savingFixed = $true
+    try {
+        if ($gridFixed.IsCurrentCellInEditMode) { [void]$gridFixed.EndEdit() }
+        try {
+            $readHash = Get-EditorFileHash -Path $script:editorFixedPath
+            $document = Invoke-SubtitleEditorIo -Arguments @("read", $script:editorFixedPath)
+            if ((Get-EditorFileHash -Path $script:editorFixedPath) -ne $readHash) {
+                throw "_fixed subtitle changed while it was being reloaded; retry."
+            }
+            Set-SubtitleGridEntries -Grid $gridFixed -Entries @($document.entries)
+            $script:lastFixedHash = $readHash
+            $script:externalChangeHash = $null
+            $script:promptedExternalChangeHash = $null
+            $script:fixedExternalConflict = $false
+            $lblFixedStatus.Text = "Reloaded _fixed file from disk."
+            Update-SubtitleEditor
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Could not reload the _fixed subtitle:`r`n$($_.Exception.Message)",
+                "Subtitle OCR Extract",
+                "OK",
+                "Error"
+            ) | Out-Null
+        }
+    }
+    finally {
+        $script:savingFixed = $false
+    }
+}
+
+function Check-ExternalFixedChange {
+    if (-not $script:editorFixedPath -or -not (Test-Path -LiteralPath $script:editorFixedPath -PathType Leaf)) { return }
+    try {
+        $currentHash = Get-EditorFileHash -Path $script:editorFixedPath
+    }
+    catch {
+        $message = "Could not check the _fixed file for external changes: $($_.Exception.Message)"
+        if ($message -ne $script:lastEditorError) {
+            Append-Log ("Subtitle editor: $message`r`n")
+            $script:lastEditorError = $message
+        }
+        $lblFixedStatus.Text = "Could not check for external changes; see the log."
+        return
+    }
+    if (-not $script:lastFixedHash) { return }
+    if ($currentHash -eq $script:lastFixedHash) {
+        $script:fixedExternalConflict = $false
+        $script:externalChangeHash = $null
+        $script:promptedExternalChangeHash = $null
+        return
+    }
+
+    $script:fixedExternalConflict = $true
+    $script:externalChangeHash = $currentHash
+    if ($script:promptedExternalChangeHash -eq $currentHash) { return }
+    $choice = [System.Windows.Forms.MessageBox]::Show(
+        "The _fixed subtitle changed outside the OCR app. Reload it now?",
+        "External subtitle change",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question
+    )
+    if ($choice -eq [System.Windows.Forms.DialogResult]::Yes) {
+        Reload-EditorFixed
+    }
+    else {
+        $script:promptedExternalChangeHash = $currentHash
+        $lblFixedStatus.Text = "External changes not loaded. Use Reload to review them."
+    }
+}
+
+function Set-EditorVideoByName {
+    param([string]$VideoName)
+    if (-not $VideoName -or $script:updatingVideoList) { return }
+    foreach ($item in $listVideos.Items) {
+        if ($item.Text -eq $VideoName) {
+            if (-not $item.Selected) {
+                $item.Selected = $true
+                $item.EnsureVisible()
+            }
+            return
+        }
+    }
+}
+
+function Update-VideoList {
+    $script:runOutputPaths = @{}
+    $previousSelection = $null
+    if ($listVideos.SelectedItems.Count -gt 0) { $previousSelection = $listVideos.SelectedItems[0].Text }
+    $script:updatingVideoList = $true
+    $listVideos.BeginUpdate()
+    try {
+        $listVideos.Items.Clear()
+        $base = $txtBase.Text.Trim('"').Trim()
+        if ($base -and (Test-Path $base)) {
+            $folders = Get-ProjectFolders -Base $base
+            if (-not $txtTrainingDataDir.Text.Trim()) {
+                $txtTrainingDataDir.Text = Join-Path $base "training_data"
+            }
+            if (Test-Path $folders.Videos) {
+                $videos = Get-ChildItem -Path $folders.Videos -File |
+                    Where-Object { $VideoExtensions -contains $_.Extension.ToLower() } |
+                    Sort-Object Name
+
+                foreach ($v in $videos) {
+                    $hasCrop = Test-Path (Join-Path $folders.Crops "$($v.BaseName).txt")
+                    $outFolder = Get-EffectiveOutputFolder -VideoDir $v.DirectoryName -Folders $folders
+                    $format = ([string]$cmbOutputFormat.SelectedItem).ToLowerInvariant()
+                    $versionPattern = '^' + [regex]::Escape($v.BaseName) + '_v\d+\.' + [regex]::Escape($format) + '$'
+                    $hasSubtitle = (Test-Path -LiteralPath (Join-Path $outFolder "$($v.BaseName).$format")) -or
+                        (@(Get-ChildItem -LiteralPath $outFolder -File -ErrorAction SilentlyContinue |
+                            Where-Object { $_.Name -match $versionPattern }).Count -gt 0)
+                    $hasLog = Test-Path (Join-Path $folders.Logs "$($v.BaseName).log")
+
+                    $item = New-Object System.Windows.Forms.ListViewItem($v.Name)
+                    $item.SubItems.Add($(if ($hasCrop) { "Yes" } else { "No" })) | Out-Null
+                    $item.SubItems.Add($(if ($hasSubtitle) { "Yes" } else { "No" })) | Out-Null
+                    $item.SubItems.Add($(if ($hasLog) { "Yes" } else { "No" })) | Out-Null
+                    $item.Tag = $v.FullName
+                    $item.Checked = -not $hasSubtitle
+                    $listVideos.Items.Add($item) | Out-Null
+                }
+            }
+        }
+    }
+    finally {
+        $listVideos.EndUpdate()
+        $script:updatingVideoList = $false
+    }
+    $selection = $null
+    if ($previousSelection) {
+        foreach ($item in $listVideos.Items) {
+            if ($item.Text -eq $previousSelection) { $selection = $item; break }
+        }
+    }
+    if (-not $selection -and $listVideos.Items.Count -gt 0) { $selection = $listVideos.Items[0] }
+    if ($selection) { $selection.Selected = $true }
+    Update-SubtitleEditor
 }
 
 $btnBrowseBase.Add_Click({
@@ -767,6 +1328,16 @@ $btnSelectAll.Add_Click({ foreach ($i in $listVideos.Items) { $i.Checked = $true
 $btnSelectNone.Add_Click({ foreach ($i in $listVideos.Items) { $i.Checked = $false } })
 $btnSelectMissing.Add_Click({
         foreach ($i in $listVideos.Items) { $i.Checked = ($i.SubItems[2].Text -eq "No") }
+    })
+$listVideos.Add_SelectedIndexChanged({
+        if (-not $script:updatingVideoList) { Update-SubtitleEditor }
+    })
+$btnSaveFixed.Add_Click({ Save-EditorFixed })
+$btnReloadFixed.Add_Click({ Reload-EditorFixed })
+$gridFixed.Add_CellEndEdit({
+        if (-not $script:savingFixed) {
+            Save-EditorFixed
+        }
     })
 
 $btnBrowseGlossary.Add_Click({
@@ -1363,6 +1934,7 @@ function Update-BatchProgress {
         $progressBatch.Maximum = [Math]::Max($total, 1)
         $progressBatch.Value = [Math]::Min([Math]::Max($counter, 0), $progressBatch.Maximum)
         $script:currentVideoLabel = "[$counter/$total] $name"
+        Set-EditorVideoByName -VideoName $name
         # A new video starting means any previously-shown stage text
         # (from the prior video) is stale until a fresh one arrives.
         $script:currentStageLabel = $null
@@ -1444,6 +2016,7 @@ $timer.Add_Tick({
         $errText = Read-NewContent -Path $script:errFile -Position ([ref]$script:errPos)
         if ($outText) { Append-Log $outText; Update-BatchProgress $outText }
         if ($errText) { Append-Log $errText }
+        Update-SubtitleEditor
 
         if ($script:proc -and $script:proc.HasExited) {
             $timer.Stop()
@@ -1502,6 +2075,21 @@ $btnRun.Add_Click({
         }
         $folders = Get-ProjectFolders -Base $base
         $videoNames = "|" + (($checked | ForEach-Object { $_.Text }) -join "|") + "|"
+        $script:runOutputPaths = @{}
+        $format = ([string]$cmbOutputFormat.SelectedItem).ToLowerInvariant()
+        foreach ($item in $checked) {
+            $videoPath = [string]$item.Tag
+            $outputFolder = Get-EffectiveOutputFolder -VideoDir (Split-Path -Parent $videoPath) -Folders $folders
+            $existingOutput = Get-LatestEditorOutputPath -Folder $outputFolder `
+                -BaseName ([IO.Path]::GetFileNameWithoutExtension($videoPath)) -Format $format
+            if ($chkOverwrite.Checked -or -not $existingOutput) {
+                $script:runOutputPaths[$item.Text] = Get-NextEditorOutputPath -Folder $outputFolder `
+                    -BaseName ([IO.Path]::GetFileNameWithoutExtension($videoPath)) -Format $format
+            }
+            else {
+                $script:runOutputPaths[$item.Text] = $existingOutput
+            }
+        }
 
         $txtLog.Clear()
         $lblStatus.Text = "Running..."
@@ -1592,7 +2180,17 @@ $form.Add_FormClosing({
         Remove-Item $script:outFile, $script:errFile -Force -ErrorAction SilentlyContinue
     })
 
-$form.Add_Shown({ Update-VideoList })
+$form.Add_Shown({
+        $availableWidth = $splitMain.ClientSize.Width
+        $preferredDistance = [Math]::Max(800, [Math]::Min(900, $availableWidth - 480 - $splitMain.SplitterWidth))
+        $splitMain.SplitterDistance = $preferredDistance
+        $splitMain.Panel1MinSize = 800
+        $splitMain.Panel2MinSize = 480
+        Update-VideoList
+    })
+$form.Add_Activated({
+        Check-ExternalFixedChange
+    })
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [void]$form.ShowDialog()
