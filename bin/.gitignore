@@ -1,0 +1,44 @@
+# Source media and generated subtitle/output files
+/videos/
+/doneocr/
+/subtitles/
+/logs/
+/crops/
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.mpg
+*.mpeg
+*.wmv
+*.m4v
+*.srt
+*.ass
+
+# Local models, checkpoints, and training data
+/models/
+/training_data/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Local configuration, credentials, and runtime artifacts
+.env
+.env.*
+!.env.example
+*secret*
+*.pem
+*.key
+*.log
+*.bak
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+/build/
+/dist/
+/.user-data/
+/.pyinstaller-work/
+zimbo_project.json

@@ -1,4 +1,4 @@
-# SubsOCRExtract_Batch
+# Zimbo
 
 A Windows toolkit for extracting **burned-in (hard-coded) Hebrew or English
 subtitles** from video files via OCR, with an optional local-LLM correction
@@ -24,7 +24,7 @@ later fine-tune the Surya OCR model.
 
 ## Quick start (GUI)
 
-The project source and Python environment are in `backend\`.
+The project source and Python environment are in `bin\`.
 From the project folder, run the launcher to start the GUI from its current
 Python source without rebuilding:
 
@@ -35,7 +35,7 @@ Python source without rebuilding:
 To run the GUI directly from source, or install its GUI requirements:
 
 ```
-Set-Location .\backend
+Set-Location .\bin
 python -m pip install -r requirements-gui.txt
 python zimbo_gui.py
 ```
@@ -48,8 +48,9 @@ folder, and the JSON filename is `<Project Name>_zimboproject.json`. Changing
 the name renames the existing JSON in its current folder. **Options > OCR
 Options…** and **Options > Training…** open the corresponding settings
 windows. Project paths and workflow options are stored in the project JSON;
-the last-opened project, dark-mode preference, and OpenAI API key stay in
-application settings beside the software. Folder selections display using
+the last-opened project and dark-mode preference stay in `bin\.user-data\config.json`.
+The OpenAI API key is protected separately in the current
+Windows user's registry. Folder selections display using
 Windows path separators.
 
 On launch, the welcome window offers **Create New Project** and **Open
@@ -57,10 +58,7 @@ Existing Project…**. Creating a project opens Project Settings; opening an
 existing project loads its selected JSON file. **Open Last Project** reopens
 the last project saved in the application settings.
 
-The legacy WinForms interface remains available with
-`.\backend\Gui.ps1` when run from the project folder.
-
-Unless a step says otherwise, run the remaining commands from `backend\`;
+Unless a step says otherwise, run the remaining commands from `bin\`;
 working folders such as `videos\`, `models\`, and `training_data\` are there.
 
 ### Build the Windows EXE
@@ -68,16 +66,24 @@ working folders such as `videos\`, `models\`, and `training_data\` are there.
 Run:
 
 ```
-.\backend\build_windows.ps1
+python .\bin\build_windows.py
 ```
 
-The build creates `backend\dist\Zimbo\Zimbo.exe` and its supporting files. The
-EXE packages the GUI; the OCR backend still uses the installed Python 3.11
-environment and OCR packages listed above, plus PowerShell and
+The build creates the runnable app at `build\Zimbo\Zimbo.exe`, with its
+required `_internal\` folder beside it. Do not run PyInstaller's intermediate
+`bin\build\Zimbo\Zimbo.exe`; it is not the complete application. The EXE
+packages the GUI; the OCR backend still uses the installed Python 3.11
+environment and OCR packages listed above, plus
 `ffmpeg`/`ffprobe` on `PATH`. Model weights and application-wide settings
-remain alongside the software in `backend\models\` and `backend\.user-data\`.
+remain alongside the software in `bin\models\` and `bin\.user-data\`.
 This keeps the app
 package manageable while preserving the existing OCR runtime.
+
+To rebuild the source-mode launcher, run from the project folder:
+
+```
+.\bin\.venv\Scripts\python.exe -m PyInstaller --noconfirm --distpath . --workpath .\bin\.pyinstaller-work\launcher .\bin\test_gui.spec
+```
 
 1. Use **Project > New Project** to create a project, or **Project > Open
    Project…** to load an existing JSON file. In **Project Settings…**, set
@@ -105,9 +111,8 @@ package manageable while preserving the existing OCR runtime.
 4. Configure output in **Project > Project Settings…**, OCR in
    **Options > OCR Options…**, and optional Surya data in
    **Options > Training…**. The title bar uses Windows-style Segoe UI text,
-   standard minimize/maximize/restore/close controls, and a **Dark mode**
-   switch. Dark mode uses a softer charcoal palette with muted text and
-   controls.
+   standard minimize/maximize/restore/close controls, and a sun/moon theme
+   toggle, also available on the welcome screen.
 5. Click **Run**. Above the log pane, two status lines and a progress bar
    show which video is currently being processed (e.g. "[2/5]
    episode.mp4") and, on the line below, the current stage within that
@@ -136,20 +141,24 @@ The maximized main window keeps the OCR controls on the left. On the right,
 the selected video's player sits above two subtitle panes. Use **Play**, **Stop**,
 the seek bar, and volume control below the video. Selecting a video loads it
 without starting playback; single-click the video to toggle play/pause. The
-currently active `_fixed` caption is overlaid on the video. The generated and
-`_fixed` cue rows, selection,
+currently active **My Subtitle** caption is overlaid on the video. The generated and
+personal subtitle cue rows, selection,
 and vertical scrolling stay aligned. **Generated subtitle** is read-only;
 select a row there and click **Copy >>** to copy its timing and caption into
-the matching `_fixed` row. Its corresponding OCR crop appears below the
-generated grid. The **_fixed subtitle** grid remains editable for caption
+the matching personal subtitle row. Its corresponding OCR crop appears below the
+generated grid. The **My Subtitle** grid remains editable for caption
 text and start/end times; the text editor below it edits the selected caption.
-Text-box edits save when you leave the editor or click **Save**. Edits are
-saved to a sibling file named `<generated-name>_fixed.srt` or
-`<generated-name>_fixed.ass`, never to the generated OCR output.
+Changes are staged in memory. Click **Save _my** to create or update the
+sibling file named `<generated-name>_my.srt` or
+`<generated-name>_my.ass`; the generated OCR output is never changed.
 Double-click a cue in either grid to seek to its start and play the video.
-Use **Delete Selected** to remove a cue from `_fixed`; its row stays visible
-as `[Deleted]` beside the generated cue. Select that generated row and click
-**Copy >>** to restore the deleted cue to `_fixed` in its original position.
+Click the green check or red cross in the **My Subtitle** grid's **#** column to
+include or exclude a cue. Excluded cues remain visible as `[Deleted]` and are
+omitted only when you save. Click the cross again to restore the cue, or use
+**Copy >>** to restore the generated text.
+Use Ctrl-click or Shift-click to select multiple captions; the caption editor
+is disabled until exactly one is selected. **Toggle selected** toggles all
+selected captions.
 
 New OCR runs save each representative subtitle crop and a cue-to-image JSON
 mapping under the project's `metadata\subtitle_crops\` folder. Existing
@@ -163,12 +172,13 @@ The editor prefers the selected subtitle format, but displays the other
 format when that is the only existing output; the displayed file path shows
 which format is open.
 
-The `_fixed` file is created from the first available OCR output and updated
-as OCR checkpoints add cues. Existing manual corrections are kept; newly
-recognized cues are appended. Changes made to `_fixed` in another app trigger
-a reload prompt when you return focus to the OCR window. Choose **Yes** to
-reload, or **No** to keep the current view; saving after choosing No asks
-before replacing the external edits.
+New OCR cues appear in the staged editor without writing `_my`. Existing
+manual corrections are kept. Switching videos, reloading, or closing with
+unsaved edits asks whether to save, discard, or cancel. Changes made to
+`_my` in another app trigger a reload prompt when you return focus to the
+OCR window; saving over external changes requires confirmation.
+When a subtitle is opened, its old `_fixed` file is renamed to `_my` if no
+`_my` file exists. If both exist, `_my` is used and `_fixed` is left untouched.
 
 ### OCR Options
 
@@ -184,11 +194,16 @@ choices are saved to the active project file.
 | Consensus frames | How many distinct frames per detected subtitle segment to OCR and "vote" across (`surya`/`openai` only; ignored for `tesseract`). Higher = more robust to a single blurry/compressed frame, but proportionally slower/costlier. `1` disables voting. |
 | Sample FPS | How many frames per second are sampled from the video to detect when a caption appears/changes/disappears. Higher = more precise segment timing but slower extraction; lower = faster but can blur together quick caption changes. |
 | Limit segments (0 = all) | Only OCR the first N detected segments - useful for cheaply testing quality/cost before committing to a full run. |
-| Create a new version | Normally videos that already have an output in the selected format are skipped; check this to create the next version without overwriting earlier files. |
+| Create a new version | Start from the beginning in the next version without overwriting earlier files. |
+| Automatically resume processing from last timing if a subtitle file exists | Resume the latest generated subtitle in the selected output folder and format, or create a new file if none exists. The last saved cue must match a detected segment or the run stops rather than risk duplicating or skipping captions. **Limit segments** applies only to new files, not resumed files. This option cannot be combined with **Create a new version**. |
 | Fix subtitle text with local LLM (Ollama) | After OCR, runs a correction pass over the finished subtitle entries via a local Ollama server, using each line's neighbors (and an optional glossary) as context to fix likely character-level OCR errors in the selected language. In Hebrew mode, it considers context-supported פ/כ and ר/ה confusions, and the common exclamation-mark/ו confusion. Uncertain-marker lines are left for manual review. Any suspicious/garbled model output falls back to the original OCR text. |
 | Model / Host | Which Ollama model/server to use for the correction pass. |
 | Glossary file (optional) | A plain-text file, one term per line, of known-correct spellings (character names, show-specific slang, recurring phrases). This is how you "teach" the correction pass about a specific show: add any word it keeps misreading and it's given to the model as context on every line. |
 | Use GPT4o for flagged lines | After OCR (and after the optional Ollama pass), automatically re-OCRs just the lines still marked `[OCR UNCERTAIN - please review/retype this line]` using GPT-4o vision, as part of the normal batch run for every checked video. See below. |
+
+When neither automatic resume nor **Create a new version** is selected, Zimbo
+asks what to do for each existing subtitle: **Yes** resumes it, **No** starts a
+new version, and **Always yes** enables automatic resume for the project.
 
 ### Surya training data (optional)
 
@@ -205,9 +220,13 @@ small dialog, kept separate from the main form so it doesn't need to grow
 for this:
 
 - **API key**: paste your key, optionally click **Test Key** to verify it
-  against the OpenAI API, then **Save** to persist it (and the model
-  below) to `<application root>\.user-data\SubsOCRExtract_Batch\config.json`
-  (ignored by Git). Once saved, the key is set as `OPENAI_API_KEY` for
+  against the OpenAI API, then click **Save**. Zimbo encrypts the key with
+  Windows DPAPI for the current Windows user and stores it in
+  `HKEY_CURRENT_USER\Software\Zimbo`. A key from an older settings file is
+  migrated on launch; the old plaintext entry is removed only after it has
+  been secured. DPAPI protects the stored value, not against other software
+  running as the same user. The model remains in project settings.
+  Once saved, the key is set as `OPENAI_API_KEY` for
   every process this GUI launches for the rest of the session (and
   automatically again on the next GUI launch) - you no longer need to set
   the environment variable yourself before using `Engine: openai` or the
@@ -238,7 +257,7 @@ It's re-enabled automatically when switching back to `surya`/`tesseract`.
 
 ## The pipeline, step by step
 
-`zimbo_gui.py` (or the packaged `Zimbo.exe`) -> `select_crop.py` (crop picking) and `Run-Batch.ps1`
+`zimbo_gui.py` (or the packaged `Zimbo.exe`) -> `select_crop.py` (crop picking) and `run_batch.py`
 (orchestration) -> `extract_subs.py` (the actual OCR/LLM engine) ->
 external tools (ffmpeg/ffprobe, Tesseract, Ollama).
 
@@ -415,9 +434,8 @@ machine has the E07 training dataset but no trained checkpoint.
 | File | Purpose |
 |---|---|
 | `zimbo_gui.py` | Main PySide6 GUI; `Zimbo.exe` is built from this entry point. |
-| `build_windows.ps1` / `Zimbo.spec` | Build the onedir Windows GUI executable. |
-| `Gui.ps1` | Legacy WinForms GUI, retained as an alternate entry point. |
-| `Run-Batch.ps1` | Batch orchestrator: resolves crop boxes/durations and calls `extract_subs.py` once per video. Can also be run standalone from the command line - see its comment-based help (`Get-Help .\Run-Batch.ps1 -Full`). |
+| `build_windows.py` / `Zimbo.spec` | Build the onedir Windows GUI executable. |
+| `run_batch.py` | Batch orchestrator: resolves crop boxes/durations and calls `extract_subs.py` once per video. Run `python run_batch.py --help` for command-line options. |
 | `extract_subs.py` | The actual OCR + segment-detection + merge + LLM-correction engine. Run `python extract_subs.py --help` for the full CLI. |
 | `select_crop.py` | Interactive crop-box picker, invoked by the GUI's "Pick Crop" button. |
 | `build_training_dataset.py` | Stage-2 dataset consolidator for the Surya training-data workflow above. Run `python build_training_dataset.py --help` for the full CLI. |
@@ -439,5 +457,5 @@ machine has the E07 training dataset but no trained checkpoint.
 
 The project JSON can be stored elsewhere and the folder paths remain relative
 to the chosen project root. The app's `models\` cache and `.user-data\`
-settings stay with the software under `backend\`; they are not stored in the
+settings stay with the software under `bin\`; they are not stored in the
 selected project folder.
