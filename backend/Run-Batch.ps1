@@ -50,6 +50,10 @@
     "<TrainingDataDir>\<video-basename>\", for later use with
     build_training_dataset.py to build a local Surya fine-tuning dataset.
 
+.PARAMETER MetadataFolder
+    If set, passed through to extract_subs.py to save representative OCR
+    crop images and subtitle cue mappings in the project's metadata folder.
+
 .PARAMETER InteractiveReview
     Open a frame review window for uncertain OCR lines.
 #>
@@ -61,6 +65,7 @@ param(
     [string]$CropsFolder,
     [string]$OutputFolder,
     [string]$LogsFolder,
+    [string]$MetadataFolder,
     [switch]$OutputNextToVideo,
     [string]$TrainingDataDir,
     [ValidateSet("srt", "ass")]
@@ -76,7 +81,6 @@ param(
     [int]$ConsensusFrames = 3,
     [double]$Fps = 5,
     [int]$LimitSegments = 0,
-    [switch]$KeepFrames,
     [switch]$Overwrite,
     [switch]$InteractiveReview,
 
@@ -92,7 +96,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ScriptRoot = $PSScriptRoot
-$env:MODEL_CACHE_DIR = Join-Path $ScriptRoot "models"
+if (-not $env:MODEL_CACHE_DIR) {
+    $env:MODEL_CACHE_DIR = Join-Path $ScriptRoot "models"
+}
 $EngineScript = Join-Path $ScriptRoot "extract_subs.py"
 $ReocrScript = Join-Path $ScriptRoot "reocr_flagged.py"
 
@@ -239,13 +245,13 @@ foreach ($video in $videos) {
     if ($Engine -eq "openai") { $pyArgs += @("--openai-model", $OpenAiModel) }
     if ($subtitleColor) { $pyArgs += @("--subtitle-color", $subtitleColor) }
     if ($LimitSegments -gt 0) { $pyArgs += @("--limit-segments", $LimitSegments) }
-    if ($KeepFrames) { $pyArgs += "--keep-frames" }
     if ($InteractiveReview) { $pyArgs += "--interactive-review" }
     if ($LlmCorrect) {
         $pyArgs += @("--llm-correct", "--llm-model", $LlmModel, "--llm-host", $LlmHost)
         if ($Glossary) { $pyArgs += @("--glossary", $Glossary) }
     }
     if ($TrainingDataDir) { $pyArgs += @("--training-data-dir", $TrainingDataDir) }
+    if ($MetadataFolder) { $pyArgs += @("--metadata-dir", $MetadataFolder) }
 
     Write-Host "Duration: ${duration}s | Engine: $Engine | Language: $Language | Crop: $crop"
     Write-Host "Output: $subtitleFile"

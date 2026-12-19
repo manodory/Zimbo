@@ -1,0 +1,4093 @@
+#!/usr/bin/env python3
+"""PySide6 desktop interface for Zimbo's subtitle OCR workflow."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QEvent,
+    QProcess,
+    QProcessEnvironment,
+    QUrl,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QBrush, QColor, QCloseEvent, QPainter, QPalette, QPixmap, QTextCursor
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMenuBar,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizeGrip,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from caption_metadata import (
+    load_caption_crop,
+    load_deleted_cues,
+    save_deleted_cues,
+    write_caption_crop_mapping,
+)
+from subtitle_editor_io import (
+    align_fixed_entries,
+    insert_document_entry,
+    read_document,
+    sync_fixed,
+    timestamp_to_seconds,
+    write_document,
+)
+
+
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".mpg", ".mpeg"}
+VIDEO_LINE = re.compile(r"^\[(\d+)/(\d+)\]\s+(.+?)\s*$")
+OCR_LINE = re.compile(r"^\[(\d+)/(\d+)\]\s+([\d.]+%\s*\|.+?)\s*$")
+LLM_LINE = re.compile(r"^\[LLM correct (\d+)/(\d+)\]\s+([\d.]+%\s*\|.+?)\s*$")
+REOCR_LINE = re.compile(r"^\[GPT4o reocr (\d+)/(\d+)\]\s+(.+?)\s*$")
+PROJECT_FILE_SUFFIX = "_zimboproject.json"
+PROJECT_SETTING_KEYS = (
+    "ProjectFolder",
+    "ProjectName",
+    "VideosFolder",
+    "SubtitlesFolder",
+    "CropsFolder",
+    "LogsFolder",
+    "TrainingDataDir",
+    "SubtitleOutputMode",
+    "OutputFormat",
+    "Engine",
+    "Language",
+    "ConsensusFrames",
+    "Fps",
+    "LimitSegments",
+    "NewVersion",
+    "LlmCorrect",
+    "LlmModel",
+    "LlmHost",
+    "Glossary",
+    "ReocrFlagged",
+    "SuryaCheckpoint",
+    "SuryaInteractiveReview",
+    "SuryaDatasetDir",
+    "TrainingEpochs",
+    "TrainingBatchSize",
+    "TrainingGradientAccumulation",
+    "TrainingLearningRate",
+    "OpenAiModel",
+    "CollectTrainingData",
+)
+APP_SETTING_KEYS = ("OpenAiApiKey", "DarkMode", "ProjectFile")
+PROJECT_FOLDER_KEYS = {
+    "VideosFolder": "videos",
+    "SubtitlesFolder": "subtitles",
+    "CropsFolder": "crops",
+    "LogsFolder": "logs",
+    "TrainingDataDir": "training_data",
+}
+PROJECT_DATA_PATH_SETTING_KEYS = frozenset(
+    (*PROJECT_FOLDER_KEYS.keys(), "SuryaDatasetDir")
+)
+
+
+def resource_path(name: str) -> Path:
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return root / name
+
+
+def application_root() -> Path:
+    if getattr(sys, "frozen", False):
+        executable_dir = Path(sys.executable).resolve().parent
+        if executable_dir.parent.name.casefold() in {"build", "dist"}:
+            return executable_dir.parent.parent
+        return executable_dir
+    return Path(__file__).resolve().parent
+
+
+def config_path() -> Path:
+    return application_root() / ".user-data" / "SubsOCRExtract_Batch" / "config.json"
+
+
+def last_project_file_from_settings() -> Path | None:
+    settings_path = config_path()
+    if not settings_path.is_file():
+        return None
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        QMessageBox.warning(
+            None,
+            "Settings",
+            f"Could not read the last-project setting from:\n{settings_path}\n\n{exc}",
+        )
+        return None
+    if not isinstance(settings, dict):
+        QMessageBox.warning(
+            None, "Settings", f"Saved settings must contain a JSON object:\n{settings_path}"
+        )
+        return None
+    value = settings.get("ProjectFile")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    project_file = Path(value).expanduser()
+    if not project_file.is_absolute():
+        project_file = application_root() / project_file
+    project_file = project_file.resolve()
+    return project_file if project_file.is_file() else None
+
+
+def model_cache_path() -> Path:
+    root = application_root() / "models"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def python_executable() -> str | None:
+    configured = os.environ.get("ZIMBO_PYTHON")
+    if configured and Path(configured).is_file():
+        return configured
+    return shutil.which("python") or shutil.which("python3")
+
+
+def python_runtime_error(executable: str | None) -> str | None:
+    if not executable:
+        return "Python 3.11 was not found. Install it or set ZIMBO_PYTHON to its executable."
+    try:
+        result = subprocess.run(
+            [
+                executable,
+                "-c",
+                "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Could not check the Python runtime:\n{exc}"
+    if result.returncode != 0:
+        return f"Could not check the Python runtime:\n{result.stderr.strip()}"
+    version = result.stdout.strip()
+    if version != "3.11":
+        return f"Python 3.11 is required; found Python {version or 'unknown'}."
+    return None
+
+
+def project_folders(base: Path) -> dict[str, Path]:
+    return {
+        "videos": base / "videos",
+        "crops": base / "crops",
+        "subtitles": base / "subtitles",
+        "training_data": base / "training_data",
+        "logs": base / "logs",
+    }
+
+
+def project_json_filename(project_name: str) -> str:
+    name = project_name.strip()
+    invalid_characters = r'[<>:"/\\|?*\x00-\x1f]'
+    reserved_names = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+    }
+    if (
+        not name
+        or name in {".", ".."}
+        or name.endswith((".", " "))
+        or re.search(invalid_characters, name)
+        or name.split(".", 1)[0].upper() in reserved_names
+    ):
+        raise ValueError("Project Name must be a valid Windows file name.")
+    return f"{name}{PROJECT_FILE_SUFFIX}"
+
+
+def project_settings_path(base: Path, project_name: str | None = None) -> Path:
+    return base / project_json_filename(project_name or base.name or "Project")
+
+
+def default_project_settings(base: Path) -> dict:
+    folders = project_folders(base)
+    return {
+        "ProjectFolder": str(base),
+        "ProjectName": base.name or "Project",
+        "VideosFolder": str(folders["videos"]),
+        "SubtitlesFolder": str(folders["subtitles"]),
+        "CropsFolder": str(folders["crops"]),
+        "LogsFolder": str(folders["logs"]),
+        "TrainingDataDir": str(folders["training_data"]),
+        "SubtitleOutputMode": "project",
+        "OutputFormat": "SRT",
+        "Engine": "surya",
+        "Language": "he",
+        "ConsensusFrames": 3,
+        "Fps": 5.0,
+        "LimitSegments": 0,
+        "NewVersion": False,
+        "LlmCorrect": True,
+        "LlmModel": "aya-expanse:8b",
+        "LlmHost": "http://localhost:11434",
+        "Glossary": "",
+        "ReocrFlagged": False,
+        "SuryaCheckpoint": "",
+        "SuryaInteractiveReview": False,
+        "SuryaDatasetDir": "",
+        "TrainingEpochs": 3.0,
+        "TrainingBatchSize": 1,
+        "TrainingGradientAccumulation": 4,
+        "TrainingLearningRate": 0.00001,
+        "OpenAiModel": "gpt-4o",
+        "CollectTrainingData": False,
+    }
+
+
+def load_project_settings(path: Path) -> dict:
+    path = path.expanduser()
+    if not path.exists():
+        return default_project_settings(path.parent)
+    if not path.is_file():
+        raise ValueError(f"Project file path is not a file: {path}")
+    values = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(values, dict):
+        raise ValueError(f"Project file must contain a JSON object: {path}")
+    root_value = values.get("ProjectFolder", ".")
+    if not isinstance(root_value, str):
+        raise ValueError(f"ProjectFolder must be a string: {path}")
+    root = Path(root_value).expanduser()
+    if not root.is_absolute():
+        root = path.parent / root
+    root = root.resolve()
+    settings = default_project_settings(root)
+    for key in PROJECT_SETTING_KEYS:
+        if key in values:
+            settings[key] = values[key]
+    settings["ProjectFolder"] = str(root)
+    if not isinstance(settings["ProjectName"], str):
+        raise ValueError(f"Project setting ProjectName must be a string: {path}")
+    if not settings["ProjectName"].strip():
+        settings["ProjectName"] = root.name or "Project"
+    settings["ProjectName"] = settings["ProjectName"].strip()
+    project_json_filename(settings["ProjectName"])
+    for key in PROJECT_FOLDER_KEYS:
+        value = settings[key]
+        if not isinstance(value, str):
+            raise ValueError(f"Project setting {key} must be a string: {path}")
+        folder = Path(value).expanduser()
+        if not folder.is_absolute():
+            folder = root / folder
+        folder = folder.resolve()
+        if not is_within_project(folder, root):
+            raise ValueError(f"Project setting {key} must stay inside {root}")
+        settings[key] = str(folder)
+    for key in ("SuryaCheckpoint", "SuryaDatasetDir"):
+        value = settings[key]
+        if not isinstance(value, str):
+            raise ValueError(f"Project setting {key} must be a string: {path}")
+        if value:
+            setting_path = Path(value).expanduser()
+            if not setting_path.is_absolute():
+                setting_path = root / setting_path
+            setting_path = setting_path.resolve()
+            if key in PROJECT_DATA_PATH_SETTING_KEYS and not is_within_project(
+                setting_path, root
+            ):
+                raise ValueError(f"Project setting {key} must stay inside {root}")
+            settings[key] = str(setting_path)
+    if settings["SubtitleOutputMode"] not in {"project", "next_to_video"}:
+        raise ValueError(f"Invalid SubtitleOutputMode in project file: {path}")
+    if settings["OutputFormat"] not in {"SRT", "ASS"}:
+        raise ValueError(f"Invalid OutputFormat in project file: {path}")
+    return settings
+
+
+def save_project_settings(path: Path, settings: dict) -> Path:
+    path = path.expanduser().resolve()
+    root = Path(settings.get("ProjectFolder") or path.parent).expanduser().resolve()
+    complete_settings = default_project_settings(root)
+    complete_settings.update(settings)
+    settings = complete_settings
+    if not isinstance(settings["ProjectName"], str):
+        raise ValueError("Project setting ProjectName must be a string.")
+    settings["ProjectName"] = settings["ProjectName"].strip()
+    project_json_filename(settings["ProjectName"])
+    root.mkdir(parents=True, exist_ok=True)
+    values: dict[str, object] = {"project_format_version": 1}
+    for key in PROJECT_SETTING_KEYS:
+        value = settings[key]
+        if key == "ProjectFolder":
+            try:
+                value = os.path.relpath(root, path.parent)
+            except ValueError:
+                value = str(root)
+        elif key in PROJECT_FOLDER_KEYS:
+            folder = Path(value).expanduser()
+            if not folder.is_absolute():
+                folder = root / folder
+            folder = folder.resolve()
+            if not is_within_project(folder, root):
+                raise ValueError(f"Project setting {key} must stay inside {root}")
+            folder.mkdir(parents=True, exist_ok=True)
+            value = str(folder.relative_to(root))
+        elif key in {"SuryaCheckpoint", "SuryaDatasetDir"} and value:
+            setting_path = Path(value).expanduser()
+            if not setting_path.is_absolute():
+                setting_path = root / setting_path
+            setting_path = setting_path.resolve()
+            if key in PROJECT_DATA_PATH_SETTING_KEYS and not is_within_project(
+                setting_path, root
+            ):
+                raise ValueError(f"Project setting {key} must stay inside {root}")
+            try:
+                value = str(setting_path.relative_to(root))
+            except ValueError:
+                value = str(setting_path)
+        values[key] = value
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(values, indent=2), encoding="utf-8")
+    return path
+
+
+def is_within_project(path: Path, project_root: Path) -> bool:
+    project_root = project_root.expanduser().resolve()
+    path = path.expanduser()
+    if not path.is_absolute():
+        path = project_root / path
+    try:
+        path.resolve().relative_to(project_root)
+    except ValueError:
+        return False
+    return True
+
+
+def latest_versioned_file(folder: Path, basename: str, suffix: str) -> Path | None:
+    if not folder.is_dir():
+        return None
+    escaped = re.escape(basename)
+    pattern = re.compile(rf"^{escaped}_v(\d+)\.{re.escape(suffix)}$", re.IGNORECASE)
+    matches = []
+    for path in folder.iterdir():
+        match = pattern.match(path.name)
+        if path.is_file() and match:
+            matches.append((int(match.group(1)), path))
+    if matches:
+        return max(matches, key=lambda item: item[0])[1]
+    legacy = folder / f"{basename}.{suffix}"
+    return legacy if legacy.is_file() else None
+
+
+def latest_subtitle(folder: Path, basename: str, preferred_format: str) -> Path | None:
+    for suffix in (preferred_format, "ass" if preferred_format == "srt" else "srt"):
+        candidate = latest_versioned_file(folder, basename, suffix)
+        if candidate:
+            return candidate
+    return None
+
+
+def next_versioned_output(folder: Path, basename: str, suffix: str) -> Path:
+    latest = latest_versioned_file(folder, basename, suffix)
+    version = 1
+    if latest:
+        match = re.search(r"_v(\d+)$", latest.stem, re.IGNORECASE)
+        if match:
+            version = int(match.group(1)) + 1
+    return folder / f"{basename}_v{version:03d}.{suffix}"
+
+
+def file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent: QWidget, settings: dict):
+        super().__init__(parent)
+        self.settings = dict(settings)
+        self.pending_ass_dataset = None
+        self.pending_fine_tune = None
+        self.setWindowTitle("OCR settings")
+        self.resize(540, 430)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.checkpoint_edit = QLineEdit(settings.get("SuryaCheckpoint", ""))
+        checkpoint_row, checkpoint_button = self._path_row(self.checkpoint_edit)
+        form.addRow("Surya checkpoint:", checkpoint_row)
+
+        self.interactive_review = QCheckBox("Review uncertain frames interactively")
+        self.interactive_review.setChecked(bool(settings.get("SuryaInteractiveReview")))
+        form.addRow("", self.interactive_review)
+
+        self.dataset_edit = QLineEdit(settings.get("SuryaDatasetDir", ""))
+        dataset_row, dataset_button = self._path_row(self.dataset_edit)
+        form.addRow("Training dataset:", dataset_row)
+
+        self.api_key = QLineEdit(settings.get("OpenAiApiKey", ""))
+        self.api_key.setEchoMode(QLineEdit.Password)
+        form.addRow("OpenAI API key:", self.api_key)
+        self.openai_model = QLineEdit(settings.get("OpenAiModel", "gpt-4o"))
+        form.addRow("OpenAI model:", self.openai_model)
+
+        self.epochs = QDoubleSpinBox()
+        self.epochs.setRange(0.5, 100)
+        self.epochs.setSingleStep(0.5)
+        self.epochs.setValue(float(settings.get("TrainingEpochs", 3)))
+        form.addRow("Fine-tune epochs:", self.epochs)
+        self.batch_size = QSpinBox()
+        self.batch_size.setRange(1, 64)
+        self.batch_size.setValue(int(settings.get("TrainingBatchSize", 1)))
+        form.addRow("Batch size:", self.batch_size)
+        self.gradient_accumulation = QSpinBox()
+        self.gradient_accumulation.setRange(1, 128)
+        self.gradient_accumulation.setValue(
+            int(settings.get("TrainingGradientAccumulation", 4))
+        )
+        form.addRow("Gradient accumulation:", self.gradient_accumulation)
+        self.learning_rate = QDoubleSpinBox()
+        self.learning_rate.setDecimals(6)
+        self.learning_rate.setRange(0.000001, 0.01)
+        self.learning_rate.setSingleStep(0.000001)
+        self.learning_rate.setValue(float(settings.get("TrainingLearningRate", 0.00001)))
+        form.addRow("Learning rate:", self.learning_rate)
+        layout.addLayout(form)
+
+        actions = QHBoxLayout()
+        self.test_key_button = QPushButton("Test API key")
+        self.test_key_button.clicked.connect(self.test_api_key)
+        actions.addWidget(self.test_key_button)
+        self.build_ass_button = QPushButton("Build dataset from ASS…")
+        self.build_ass_button.clicked.connect(self.build_ass_dataset)
+        actions.addWidget(self.build_ass_button)
+        self.fine_tune_button = QPushButton("Fine-tune Surya…")
+        self.fine_tune_button.clicked.connect(self.fine_tune)
+        actions.addWidget(self.fine_tune_button)
+        layout.addLayout(actions)
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        checkpoint_button.clicked.connect(
+            lambda: self._browse_directory(self.checkpoint_edit)
+        )
+        dataset_button.clicked.connect(
+            lambda: self._browse_directory(
+                self.dataset_edit,
+                str(parent._project_folders()["training_data"]),
+            )
+        )
+
+    @staticmethod
+    def _path_row(edit: QLineEdit):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(edit)
+        button = QPushButton("Browse…")
+        layout.addWidget(button)
+        return row, button
+
+    def _browse_directory(self, edit: QLineEdit, initial_directory: str = "") -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose folder", edit.text() or initial_directory
+        )
+        if path:
+            edit.setText(str(Path(path).expanduser().resolve()))
+
+    def test_api_key(self) -> None:
+        key = self.api_key.text().strip()
+        if not key:
+            self.status.setText("Enter an API key first.")
+            return
+        self.test_key_button.setEnabled(False)
+        self.status.setText("Testing key…")
+        QApplication.processEvents()
+        request = urllib.request.Request(
+            "https://api.openai.com/v1/models",
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                self.status.setText(f"Key works (HTTP {response.status}).")
+        except Exception as exc:
+            self.status.setText(f"Key test failed: {exc}")
+        finally:
+            self.test_key_button.setEnabled(True)
+
+    def build_ass_dataset(self) -> None:
+        ass_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose corrected ASS subtitle",
+            str(self.parent()._project_folders()["subtitles"]),
+            "ASS (*.ass)",
+        )
+        if not ass_path:
+            return
+        project_root = Path(self.parent().project_edit.text()).expanduser()
+        if not is_within_project(Path(ass_path), project_root):
+            QMessageBox.warning(
+                self, "Build dataset from ASS",
+                "Choose a subtitle inside the selected project folder.",
+            )
+            return
+        base = Path(ass_path).stem
+        video_root = self.parent()._project_folders()["videos"]
+        video_path = next(
+            (video_root / f"{base}{ext}" for ext in VIDEO_EXTENSIONS if (video_root / f"{base}{ext}").is_file()),
+            None,
+        )
+        if video_path is None:
+            selected, _ = QFileDialog.getOpenFileName(
+                self, "Choose paired video", str(video_root), "Video files (*.mp4 *.mkv *.avi *.mov *.wmv *.mpg *.mpeg)"
+            )
+            if not selected:
+                return
+            video_path = Path(selected)
+        if not is_within_project(video_path, project_root):
+            QMessageBox.warning(
+                self, "Build dataset from ASS",
+                "Choose a video inside the selected project folder.",
+            )
+            return
+        self.pending_ass_dataset = {
+            "ass": ass_path,
+            "video": str(video_path),
+        }
+        self.status.setText("ASS/video pair selected. Click Save to start building the dataset.")
+
+    def fine_tune(self) -> None:
+        dataset = self.dataset_edit.text().strip()
+        if not dataset or not (Path(dataset) / "metadata.jsonl").is_file():
+            QMessageBox.warning(self, "Fine-tune Surya", "Choose a dataset containing metadata.jsonl first.")
+            return
+        self.pending_fine_tune = {
+            "dataset": dataset,
+            "epochs": self.epochs.value(),
+            "batch_size": self.batch_size.value(),
+            "gradient_accumulation": self.gradient_accumulation.value(),
+            "learning_rate": self.learning_rate.value(),
+        }
+        self.status.setText("Fine-tune settings ready. Click Save to start training.")
+
+    def values(self) -> dict:
+        values = {
+            "SuryaCheckpoint": self.checkpoint_edit.text().strip(),
+            "SuryaInteractiveReview": self.interactive_review.isChecked(),
+            "SuryaDatasetDir": self.dataset_edit.text().strip(),
+            "OpenAiApiKey": self.api_key.text().strip(),
+            "OpenAiModel": self.openai_model.text().strip() or "gpt-4o",
+            "TrainingEpochs": self.epochs.value(),
+            "TrainingBatchSize": self.batch_size.value(),
+            "TrainingGradientAccumulation": self.gradient_accumulation.value(),
+            "TrainingLearningRate": self.learning_rate.value(),
+        }
+        if self.pending_ass_dataset:
+            values["_PendingAssDataset"] = self.pending_ass_dataset
+        if self.pending_fine_tune:
+            values["_PendingFineTune"] = self.pending_fine_tune
+        return values
+
+
+class TitleBar(QWidget):
+    def __init__(self, window: QMainWindow):
+        super().__init__(window)
+        self.window = window
+        self._drag_offset = None
+        self.setObjectName("titleBar")
+        self.setFixedHeight(40)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 0, 0, 0)
+        layout.setSpacing(8)
+        self.title = QLabel(window.windowTitle())
+        self.title.setObjectName("windowTitleLabel")
+        layout.addWidget(self.title)
+        layout.addStretch(1)
+        self.dark_toggle = QToolButton(self)
+        self.dark_toggle.setObjectName("darkModeToggle")
+        self.dark_toggle.setText("Dark mode")
+        self.dark_toggle.setCheckable(True)
+        self.dark_toggle.setToolTip("Toggle dark mode")
+        layout.addWidget(self.dark_toggle)
+        self.minimize_button = QToolButton(self)
+        self.minimize_button.setObjectName("titleBarButton")
+        self.minimize_button.setText("\ue921")
+        self.minimize_button.setToolTip("Minimize")
+        self.minimize_button.setAccessibleName("Minimize")
+        self.minimize_button.setFixedSize(46, 40)
+        self.minimize_button.clicked.connect(window.showMinimized)
+        layout.addWidget(self.minimize_button)
+        self.maximize_button = QToolButton(self)
+        self.maximize_button.setObjectName("titleBarButton")
+        self.maximize_button.setFixedSize(46, 40)
+        self.maximize_button.clicked.connect(self.toggle_maximized)
+        self.sync_window_state()
+        layout.addWidget(self.maximize_button)
+        self.close_button = QToolButton(self)
+        self.close_button.setObjectName("titleBarCloseButton")
+        self.close_button.setText("\ue8bb")
+        self.close_button.setToolTip("Close")
+        self.close_button.setAccessibleName("Close")
+        self.close_button.setFixedSize(46, 40)
+        self.close_button.clicked.connect(window.close)
+        layout.addWidget(self.close_button)
+        self.set_dark_mode(False)
+
+    def toggle_maximized(self) -> None:
+        if self.window.isMaximized():
+            self.window.showNormal()
+        else:
+            self.window.showMaximized()
+        self.sync_window_state()
+
+    def sync_window_state(self) -> None:
+        maximized = self.window.isMaximized()
+        self.maximize_button.setText("\ue923" if maximized else "\ue922")
+        label = "Restore Down" if maximized else "Maximize"
+        self.maximize_button.setToolTip(label)
+        self.maximize_button.setAccessibleName(label)
+
+    def set_dark_mode(self, enabled: bool) -> None:
+        if enabled:
+            title_bg = "#202124"
+            title_text = "#e1e4e8"
+            hover_bg = "#383b40"
+            pressed_bg = "#45494f"
+            toggle_hover = "#34383e"
+            toggle_checked = "#273b4d"
+            toggle_checked_text = "#c5e0f7"
+            border = "#34373c"
+        else:
+            title_bg = "#f3f3f3"
+            title_text = "#1c1c1c"
+            hover_bg = "#e5e5e5"
+            pressed_bg = "#d6d6d6"
+            toggle_hover = "#e8e8e8"
+            toggle_checked = "#dcecff"
+            toggle_checked_text = "#004e8a"
+            border = "#e5e5e5"
+        self.setStyleSheet(
+            f"""
+            QWidget#titleBar {{
+                background-color: {title_bg};
+                border-bottom: 1px solid {border};
+            }}
+            QLabel#windowTitleLabel {{
+                background: transparent;
+                color: {title_text};
+                font-family: "Segoe UI";
+                font-size: 12px;
+                font-weight: 400;
+            }}
+            QToolButton#darkModeToggle {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                color: {title_text};
+                font-family: "Segoe UI";
+                font-size: 12px;
+                padding: 5px 10px;
+            }}
+            QToolButton#darkModeToggle:hover {{
+                background-color: {toggle_hover};
+            }}
+            QToolButton#darkModeToggle:checked {{
+                background-color: {toggle_checked};
+                color: {toggle_checked_text};
+            }}
+            QToolButton#titleBarButton, QToolButton#titleBarCloseButton {{
+                background: transparent;
+                border: 0;
+                border-radius: 0;
+                color: {title_text};
+                font-family: "Segoe MDL2 Assets";
+                font-size: 10px;
+                padding: 0;
+            }}
+            QToolButton#titleBarButton:hover {{
+                background-color: {hover_bg};
+            }}
+            QToolButton#titleBarButton:pressed {{
+                background-color: {pressed_bg};
+            }}
+            QToolButton#titleBarCloseButton:hover {{
+                background-color: #c42b1c;
+                color: #ffffff;
+            }}
+            QToolButton#titleBarCloseButton:pressed {{
+                background-color: #a52114;
+                color: #ffffff;
+            }}
+            """
+        )
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.window.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton and not self.window.isMaximized():
+            self.window.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.toggle_maximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class ClickableVideoWidget(QWidget):
+    clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.video_sink = QVideoSink(self)
+        self.video_sink.videoFrameChanged.connect(self._set_video_frame)
+        self._frame = QVideoFrame()
+        self.subtitle = ""
+
+    def _set_video_frame(self, frame: QVideoFrame) -> None:
+        self._frame = frame
+        self.update()
+
+    def set_subtitle(self, text: str) -> None:
+        if self.subtitle != text:
+            self.subtitle = text
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111111"))
+        if self._frame.isValid():
+            options = QVideoFrame.PaintOptions()
+            options.paintFlags = QVideoFrame.PaintOptions.PaintFlag.DontDrawSubtitles
+            self._frame.paint(painter, self.rect(), options)
+        if self.subtitle:
+            font = painter.font()
+            font.setPixelSize(18)
+            font.setBold(True)
+            painter.setFont(font)
+            flags = (
+                Qt.AlignmentFlag.AlignHCenter
+                | Qt.AlignmentFlag.AlignBottom
+                | Qt.TextFlag.TextWordWrap
+            )
+            rect = self.rect().adjusted(18, 0, -18, -14)
+            painter.setPen(QColor("#000000"))
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+                painter.drawText(rect.translated(dx, dy), flags, self.subtitle)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(rect, flags, self.subtitle)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class WelcomeDialog(QDialog):
+    def __init__(self, last_project_file: Path | None = None):
+        super().__init__()
+        self.setWindowTitle("Welcome to Zimbo")
+        self.setMinimumWidth(440)
+        self.choice: str | None = None
+        self.project_file: Path | None = None
+        self.last_project_file = (
+            last_project_file.expanduser().resolve()
+            if last_project_file is not None
+            else None
+        )
+
+        layout = QVBoxLayout(self)
+        title = QLabel("Welcome to Zimbo")
+        title.setStyleSheet("font-size: 18px; font-weight: 600;")
+        layout.addWidget(title)
+        layout.addWidget(QLabel("Create a new project or open an existing project file."))
+
+        self.open_last_project_button = QPushButton("Open Last Project")
+        self.open_last_project_button.setEnabled(
+            self.last_project_file is not None and self.last_project_file.is_file()
+        )
+        if self.last_project_file is not None:
+            self.open_last_project_button.setToolTip(str(self.last_project_file))
+        layout.addWidget(self.open_last_project_button)
+        actions = QHBoxLayout()
+        self.new_project_button = QPushButton("Create New Project")
+        self.open_project_button = QPushButton("Open Existing Project…")
+        actions.addWidget(self.new_project_button)
+        actions.addWidget(self.open_project_button)
+        layout.addLayout(actions)
+        self.cancel_button = QPushButton("Cancel")
+        layout.addWidget(self.cancel_button, alignment=Qt.AlignRight)
+
+        self.new_project_button.clicked.connect(self.choose_new_project)
+        self.open_project_button.clicked.connect(self.choose_existing_project)
+        self.open_last_project_button.clicked.connect(self.choose_last_project)
+        self.cancel_button.clicked.connect(self.reject)
+
+    def choose_new_project(self) -> None:
+        self.choice = "new"
+        self.accept()
+
+    def choose_existing_project(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Zimbo project",
+            str(application_root()),
+            "Zimbo project (*_zimboproject.json);;JSON files (*.json)",
+        )
+        if path:
+            self.project_file = Path(path).expanduser().resolve()
+            self.choice = "open"
+            self.accept()
+
+    def choose_last_project(self) -> None:
+        if self.last_project_file is None:
+            return
+        if not self.last_project_file.is_file():
+            self.open_last_project_button.setEnabled(False)
+            QMessageBox.warning(
+                self,
+                "Open Last Project",
+                f"The last project file no longer exists:\n{self.last_project_file}",
+            )
+            return
+        self.project_file = self.last_project_file
+        self.choice = "open"
+        self.accept()
+
+
+class CropPreview(QLabel):
+    def __init__(self):
+        super().__init__()
+        self._source_pixmap = QPixmap()
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumSize(220, 130)
+        self.setMaximumHeight(190)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.set_placeholder("Select a generated caption to view its OCR crop.")
+
+    def set_placeholder(self, text: str) -> None:
+        self._source_pixmap = QPixmap()
+        self.setPixmap(QPixmap())
+        self.setText(text)
+
+    def set_image(self, path: Path) -> bool:
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            return False
+        self._source_pixmap = pixmap
+        self.setText("")
+        self._update_pixmap()
+        return True
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_pixmap()
+
+    def _update_pixmap(self) -> None:
+        if self._source_pixmap.isNull() or self.contentsRect().isEmpty():
+            return
+        self.setPixmap(
+            self._source_pixmap.scaled(
+                self.contentsRect().size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+
+class CaptionTextEdit(QPlainTextEdit):
+    editingFinished = Signal()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.editingFinished.emit()
+
+
+class MainWindow(QMainWindow):
+    def __init__(
+        self,
+        project_override: Path | None = None,
+        startup_project_file: Path | None = None,
+        start_new_project: bool = False,
+    ):
+        super().__init__()
+        self.setWindowTitle("Zimbo — Subtitle OCR")
+        self.resize(1600, 960)
+        self.setMinimumSize(1024, 640)
+        self.application_settings = self._load_settings()
+        self.project_override = project_override
+        self._startup_project_pending = (
+            start_new_project or startup_project_file is not None
+        )
+        if project_override is not None:
+            initial_root = Path(project_override).expanduser().resolve()
+        elif start_new_project:
+            initial_root = application_root()
+        elif startup_project_file is not None:
+            initial_root = Path(startup_project_file).expanduser().resolve().parent
+        else:
+            initial_root = Path(
+                self.application_settings.get("ProjectFolder") or application_root()
+            ).expanduser().resolve()
+        self._legacy_project_settings = {
+            key: self.application_settings[key]
+            for key in PROJECT_SETTING_KEYS
+            if key in self.application_settings
+        }
+        self.settings = default_project_settings(initial_root)
+        self.settings.update(self._legacy_project_settings)
+        self.settings["ProjectFolder"] = str(initial_root)
+        self.settings["ProjectFile"] = str(
+            project_settings_path(initial_root)
+            if project_override is not None or start_new_project
+            else (
+                Path(startup_project_file).expanduser().resolve()
+                if startup_project_file is not None
+                else self.application_settings.get(
+                    "ProjectFile", project_settings_path(initial_root)
+                )
+            )
+        )
+        for key in APP_SETTING_KEYS:
+            if (
+                key == "ProjectFile"
+                and (
+                    project_override is not None
+                    or startup_project_file is not None
+                    or start_new_project
+                )
+            ):
+                continue
+            if key in self.application_settings:
+                self.settings[key] = self.application_settings[key]
+        self.python = python_executable()
+        self.run_output_paths: dict[str, Path] = {}
+        self.current_player_video: Path | None = None
+        self.current_generated: Path | None = None
+        self.current_fixed: Path | None = None
+        self.deleted_cues: dict[int, dict] = {}
+        self.fixed_playback_entries: list[tuple[float, float, str]] = []
+        self.fixed_removed_source_indices: set[int] = set()
+        self.pending_playback_seek: int | None = None
+        self.crop_process: QProcess | None = None
+        self.crop_request: dict | None = None
+        self.generated_fingerprint: tuple[int, int] | None = None
+        self.last_fixed_hash: str | None = None
+        self.external_hash: str | None = None
+        self.prompted_external_hash: str | None = None
+        self.fixed_external_conflict = False
+        self.editor_loaded = False
+        self.updating_grids = False
+        self.batch_process: QProcess | None = None
+        self.aux_process: QProcess | None = None
+        self.temp_mapping: Path | None = None
+        self.crop_queue: list[Path] = []
+        self.current_video_label = ""
+        self.current_stage_label = ""
+        self._active_project: Path | None = None
+        self._project_settings_load_failed = False
+        self._build_ui()
+        if start_new_project:
+            self._apply_project_settings(
+                default_project_settings(initial_root),
+                project_settings_path(initial_root),
+            )
+        elif startup_project_file is not None:
+            if not Path(startup_project_file).expanduser().is_file():
+                self._project_settings_load_failed = True
+                QMessageBox.critical(
+                    self,
+                    "Open Project",
+                    f"Project file not found:\n{startup_project_file}",
+                )
+            else:
+                self._load_project_settings()
+                if not self._project_settings_load_failed:
+                    self._startup_project_pending = False
+                    if self.project_override is None:
+                        self._save_settings()
+        else:
+            self._load_project_settings(allow_legacy=self.project_override is None)
+        self._connect_ui()
+        self._apply_engine_state()
+        self._apply_dark_mode(bool(self.settings.get("DarkMode", False)))
+        self.refresh_videos()
+        self.editor_timer = QTimer(self)
+        self.editor_timer.setInterval(500)
+        self.editor_timer.timeout.connect(self.update_editor)
+        self.editor_timer.start()
+
+    def _load_settings(self) -> dict:
+        path = config_path()
+        if not path.is_file():
+            return {}
+        try:
+            value = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(
+                self, "Settings", f"Could not load saved settings from:\n{path}\n\n{exc}"
+            )
+            return {}
+        if not isinstance(value, dict):
+            QMessageBox.warning(
+                self, "Settings", f"Saved settings must contain a JSON object:\n{path}"
+            )
+            return {}
+        return value
+
+    def _save_settings(self) -> bool:
+        path = config_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            values = {
+                key: self.settings[key]
+                for key in APP_SETTING_KEYS
+                if key in self.settings
+            }
+            values["ProjectFile"] = str(self._project_file())
+            path.write_text(json.dumps(values, indent=2), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.critical(
+                self, "Settings", f"Could not save settings to:\n{path}\n\n{exc}"
+            )
+            return False
+        self.settings["ProjectFile"] = str(self._project_file())
+        return True
+
+    def _load_project_settings(self, allow_legacy: bool = False) -> None:
+        path = self._project_file()
+        self._project_settings_load_failed = False
+        try:
+            if allow_legacy and not path.exists():
+                project_values = default_project_settings(self._base())
+                project_values.update(self._legacy_project_settings)
+                project_values["ProjectFolder"] = str(self._base())
+            else:
+                project_values = load_project_settings(path)
+            self._apply_project_settings(project_values, path)
+        except (OSError, ValueError) as exc:
+            self._project_settings_load_failed = True
+            QMessageBox.warning(
+                self, "Project settings", f"Could not load project file:\n{path}\n\n{exc}"
+            )
+
+    def _save_project_settings(self, project_file: Path | None = None) -> bool:
+        if self._project_settings_load_failed:
+            QMessageBox.critical(
+                self, "Project settings",
+                "The current project file could not be loaded and was not overwritten.",
+            )
+            return False
+        source_path = (project_file or self._project_file()).resolve()
+        try:
+            values = self._collect_project_settings()
+            target_path = source_path.with_name(
+                project_json_filename(values["ProjectName"])
+            )
+            if source_path != target_path and target_path.exists():
+                raise FileExistsError(
+                    f"A project file already exists at the name-derived path:\n{target_path}"
+                )
+            saved_path = save_project_settings(target_path, values)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(
+                self,
+                "Project settings",
+                f"Could not save project file from:\n{source_path}\n\n{exc}",
+            )
+            return False
+        self.project_file_edit.setText(str(saved_path))
+        values["ProjectFile"] = str(saved_path)
+        self.settings.update(values)
+        self.settings["ProjectFile"] = str(saved_path)
+        self._active_project = saved_path
+        if source_path != saved_path and source_path.is_file():
+            try:
+                source_path.unlink()
+            except OSError as exc:
+                QMessageBox.warning(
+                    self,
+                    "Project file renamed",
+                    f"The project was saved as:\n{saved_path}\n\n"
+                    f"The previous JSON file could not be removed:\n{source_path}\n\n{exc}",
+                )
+        if source_path != saved_path and self.project_override is None:
+            self._save_settings()
+        return True
+
+    def _build_ui(self) -> None:
+        self.setWindowFlag(Qt.FramelessWindowHint, True)
+        main_root = QWidget(self)
+        main_layout = QVBoxLayout(main_root)
+        main_layout.setContentsMargins(1, 1, 1, 1)
+        main_layout.setSpacing(0)
+        self.title_bar = TitleBar(self)
+        main_layout.addWidget(self.title_bar)
+        self.main_menubar = QMenuBar(main_root)
+        project_menu = self.main_menubar.addMenu("Project")
+        self.new_project_action = project_menu.addAction("New Project")
+        self.open_project_action = project_menu.addAction("Open Project…")
+        project_menu.addSeparator()
+        self.project_settings_action = project_menu.addAction("Project Settings…")
+        options_menu = self.main_menubar.addMenu("Options")
+        self.ocr_options_action = options_menu.addAction("OCR Options…")
+        self.training_options_action = options_menu.addAction("Training…")
+        main_layout.addWidget(self.main_menubar)
+
+        split = QSplitter(Qt.Horizontal)
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setMinimumWidth(640)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(8, 8, 8, 8)
+
+        self.project_edit = QLineEdit(str(self.settings["ProjectFolder"]))
+        self.project_browse = QPushButton("Browse…")
+        project_row = QWidget()
+        project_row_layout = QHBoxLayout(project_row)
+        project_row_layout.setContentsMargins(0, 0, 0, 0)
+        project_row_layout.addWidget(self.project_edit, 1)
+        project_row_layout.addWidget(self.project_browse)
+
+        self.project_name_edit = QLineEdit(str(self.settings["ProjectName"]))
+        self.project_file_edit = QLineEdit(str(self.settings.get("ProjectFile", "")))
+        self.project_file_browse = QPushButton("Browse…")
+        project_file_row = QWidget()
+        project_file_layout = QHBoxLayout(project_file_row)
+        project_file_layout.setContentsMargins(0, 0, 0, 0)
+        project_file_layout.addWidget(self.project_file_edit, 1)
+        project_file_layout.addWidget(self.project_file_browse)
+
+        self.folder_edits: dict[str, QLineEdit] = {}
+        self.folder_browse_buttons: dict[str, QPushButton] = {}
+        project_box = QGroupBox("Project folders")
+        project_form = QFormLayout(project_box)
+        project_form.addRow("Project folder:", project_row)
+        project_form.addRow("Project name:", self.project_name_edit)
+        project_form.addRow("Project file:", project_file_row)
+        for key, label in (
+            ("VideosFolder", "Videos:"),
+            ("SubtitlesFolder", "Subtitles:"),
+            ("CropsFolder", "Crops:"),
+            ("TrainingDataDir", "Training data:"),
+            ("LogsFolder", "Logs:"),
+        ):
+            edit = QLineEdit(str(self.settings.get(key, "")))
+            browse = QPushButton("Browse…")
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(edit, 1)
+            row_layout.addWidget(browse)
+            self.folder_edits[key] = edit
+            self.folder_browse_buttons[key] = browse
+            project_form.addRow(label, row)
+        self.project_dialog = QDialog(self)
+        self.project_dialog.setWindowTitle("Project Settings")
+        self.project_dialog.resize(760, 520)
+        project_dialog_layout = QVBoxLayout(self.project_dialog)
+        project_dialog_layout.addWidget(project_box)
+        self.project_dialog_buttons = QDialogButtonBox(
+            QDialogButtonBox.Save | QDialogButtonBox.Cancel
+        )
+        self.project_dialog_buttons.accepted.connect(self.accept_project_settings)
+        self.project_dialog_buttons.rejected.connect(self.project_dialog.reject)
+
+        self.refresh_button = QPushButton("Refresh")
+        project_summary = QWidget()
+        project_summary_layout = QHBoxLayout(project_summary)
+        project_summary_layout.setContentsMargins(0, 0, 0, 0)
+        self.project_label = QLabel("")
+        self.project_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        project_summary_layout.addWidget(self.project_label, 1)
+        project_summary_layout.addWidget(self.refresh_button)
+        left_layout.addWidget(project_summary)
+
+        self.video_table = QTableWidget(0, 4)
+        self.video_table.setHorizontalHeaderLabels(["Video", "Crop", "Subtitle", "Log"])
+        self.video_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.video_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.video_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.video_table.verticalHeader().setVisible(False)
+        self.video_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3):
+            self.video_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.video_table.setMinimumHeight(190)
+
+        video_actions = QHBoxLayout()
+        self.select_all_button = QPushButton("Select all")
+        self.select_none_button = QPushButton("Select none")
+        self.select_missing_button = QPushButton("Select missing")
+        self.crop_button = QPushButton("Pick crop for checked")
+        for button in (self.select_all_button, self.select_none_button, self.select_missing_button, self.crop_button):
+            video_actions.addWidget(button)
+        video_content = QWidget()
+        video_content_layout = QVBoxLayout(video_content)
+        video_content_layout.setContentsMargins(0, 0, 0, 0)
+        video_content_layout.addWidget(self.video_table)
+        video_content_layout.addLayout(video_actions)
+        self.video_toggle = QToolButton()
+        self.video_toggle.setText("Videos (check the ones to process)")
+        self.video_toggle.setCheckable(True)
+        self.video_toggle.setChecked(True)
+        self.video_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.video_toggle.setArrowType(Qt.DownArrow)
+        self.video_toggle.toggled.connect(
+            lambda visible: (
+                video_content.setVisible(visible),
+                self.video_toggle.setArrowType(Qt.DownArrow if visible else Qt.RightArrow),
+            )
+        )
+        left_layout.addWidget(self.video_toggle)
+        left_layout.addWidget(video_content)
+
+        output_box = QGroupBox("Subtitle output location")
+        output_layout = QGridLayout(output_box)
+        self.output_project = QRadioButton("Project subtitles folder")
+        self.output_next_to = QRadioButton("Next to each video")
+        self.output_project.setChecked(
+            self.settings.get("SubtitleOutputMode", "project") == "project"
+        )
+        self.output_next_to.setChecked(
+            self.settings.get("SubtitleOutputMode") == "next_to_video"
+        )
+        self.output_format = QComboBox()
+        self.output_format.addItems(["SRT", "ASS"])
+        self.output_format.setCurrentText(self.settings.get("OutputFormat", "SRT"))
+        output_layout.addWidget(self.output_project, 0, 0)
+        output_layout.addWidget(self.output_next_to, 0, 1)
+        output_layout.addWidget(QLabel("Subtitle format:"), 1, 0)
+        output_layout.addWidget(self.output_format, 1, 1)
+        project_dialog_layout.addWidget(output_box)
+        project_dialog_layout.addWidget(self.project_dialog_buttons)
+
+        options_box = QGroupBox("OCR options")
+        options = QGridLayout(options_box)
+        self.engine = QComboBox()
+        self.engine.addItem("Surya", "surya")
+        self.engine.addItem("OpenAI", "openai")
+        self.engine.addItem("Tesseract", "tesseract")
+        self.engine.setCurrentIndex(
+            max(0, self.engine.findData(self.settings.get("Engine", "surya")))
+        )
+        self.engine_settings_button = QPushButton("OpenAI settings")
+        self.surya_settings_button = QPushButton("Surya settings")
+        self.language = QComboBox()
+        self.language.addItem("Hebrew", "he")
+        self.language.addItem("English", "en")
+        self.language.setCurrentIndex(
+            max(0, self.language.findData(self.settings.get("Language", "he")))
+        )
+        self.consensus = QSpinBox()
+        self.consensus.setRange(1, 20)
+        self.consensus.setValue(int(self.settings.get("ConsensusFrames", 3)))
+        self.fps = QDoubleSpinBox()
+        self.fps.setRange(0.1, 60)
+        self.fps.setDecimals(1)
+        self.fps.setValue(float(self.settings.get("Fps", 5)))
+        self.limit_segments = QSpinBox()
+        self.limit_segments.setRange(0, 100000)
+        self.limit_segments.setValue(int(self.settings.get("LimitSegments", 0)))
+        self.new_version = QCheckBox("Create a new version")
+        self.new_version.setChecked(bool(self.settings.get("NewVersion", False)))
+        self.llm_correct = QCheckBox("Fix subtitle text with local LLM (Ollama)")
+        self.llm_correct.setChecked(bool(self.settings.get("LlmCorrect", True)))
+        self.llm_model = QLineEdit(self.settings.get("LlmModel", "aya-expanse:8b"))
+        self.llm_host = QLineEdit(self.settings.get("LlmHost", "http://localhost:11434"))
+        self.glossary = QLineEdit(self.settings.get("Glossary", ""))
+        self.glossary_browse = QPushButton("Browse…")
+        self.glossary_clear = QPushButton("Clear")
+        self.reocr_flagged = QCheckBox("Use GPT-4o for flagged lines")
+        self.reocr_flagged.setChecked(bool(self.settings.get("ReocrFlagged", False)))
+        self.reocr_settings_button = QPushButton("OpenAI settings")
+        self.training_collect = QCheckBox("Collect training data during this run")
+        self.training_collect.setChecked(
+            bool(self.settings.get("CollectTrainingData", False))
+        )
+        self.training_dir = QLineEdit(str(self.settings.get("TrainingDataDir", "")))
+        self.training_browse = QPushButton("Browse…")
+        self.build_dataset_button = QPushButton("Build dataset")
+        self.learn_button = QPushButton("Learn from corrected subtitles…")
+
+        options.addWidget(QLabel("Engine:"), 0, 0)
+        options.addWidget(self.engine, 0, 1)
+        options.addWidget(self.engine_settings_button, 0, 2)
+        options.addWidget(self.surya_settings_button, 0, 3)
+        options.addWidget(QLabel("Language:"), 1, 0)
+        options.addWidget(self.language, 1, 1)
+        options.addWidget(QLabel("Consensus frames:"), 1, 2)
+        options.addWidget(self.consensus, 1, 3)
+        options.addWidget(QLabel("Sample FPS:"), 2, 0)
+        options.addWidget(self.fps, 2, 1)
+        options.addWidget(QLabel("Limit segments (0 = all):"), 2, 2)
+        options.addWidget(self.limit_segments, 2, 3)
+        options.addWidget(self.new_version, 3, 0, 1, 4)
+        options.addWidget(self.llm_correct, 4, 0, 1, 4)
+        options.addWidget(QLabel("Ollama model:"), 5, 0)
+        options.addWidget(self.llm_model, 5, 1)
+        options.addWidget(QLabel("Host:"), 5, 2)
+        options.addWidget(self.llm_host, 5, 3)
+        options.addWidget(QLabel("Glossary:"), 6, 0)
+        options.addWidget(self.glossary, 6, 1, 1, 2)
+        options.addWidget(self.glossary_browse, 6, 3)
+        options.addWidget(self.glossary_clear, 7, 3)
+        options.addWidget(self.reocr_flagged, 7, 0, 1, 2)
+        options.addWidget(self.reocr_settings_button, 7, 2)
+        self.ocr_dialog = QDialog(self)
+        self.ocr_dialog.setWindowTitle("OCR Options")
+        ocr_dialog_layout = QVBoxLayout(self.ocr_dialog)
+        ocr_dialog_layout.addWidget(options_box)
+        self.ocr_dialog_buttons = QDialogButtonBox(
+            QDialogButtonBox.Save | QDialogButtonBox.Cancel
+        )
+        self.ocr_dialog_buttons.accepted.connect(self.accept_ocr_options)
+        self.ocr_dialog_buttons.rejected.connect(self.ocr_dialog.reject)
+        ocr_dialog_layout.addWidget(self.ocr_dialog_buttons)
+
+        training_box = QGroupBox("Surya training data (optional)")
+        training = QGridLayout(training_box)
+        training.addWidget(self.training_collect, 0, 0, 1, 3)
+        training.addWidget(QLabel("Folder:"), 1, 0)
+        training.addWidget(self.training_dir, 1, 1)
+        training.addWidget(self.training_browse, 1, 2)
+        training.addWidget(self.build_dataset_button, 2, 1)
+        training.addWidget(self.learn_button, 2, 2)
+        self.training_dialog = QDialog(self)
+        self.training_dialog.setWindowTitle("Training")
+        training_dialog_layout = QVBoxLayout(self.training_dialog)
+        training_dialog_layout.addWidget(training_box)
+        self.training_advanced_button = QPushButton("Training model settings…")
+        training_dialog_layout.addWidget(self.training_advanced_button)
+        self.training_dialog_buttons = QDialogButtonBox(
+            QDialogButtonBox.Save | QDialogButtonBox.Cancel
+        )
+        self.training_dialog_buttons.accepted.connect(self.accept_training_options)
+        self.training_dialog_buttons.rejected.connect(self.training_dialog.reject)
+        training_dialog_layout.addWidget(self.training_dialog_buttons)
+
+        run_row = QHBoxLayout()
+        self.run_button = QPushButton("Run")
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setEnabled(False)
+        self.clear_log_button = QPushButton("Clear log")
+        run_row.addWidget(self.run_button)
+        run_row.addWidget(self.stop_button)
+        run_row.addStretch(1)
+        run_row.addWidget(self.clear_log_button)
+        left_layout.addLayout(run_row)
+        self.status_label = QLabel("Ready.")
+        self.stage_label = QLabel("")
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(140)
+        left_layout.addWidget(self.status_label)
+        left_layout.addWidget(self.stage_label)
+        left_layout.addWidget(self.progress)
+        left_layout.addWidget(self.log, 1)
+        left_scroll.setWidget(left)
+        split.addWidget(left_scroll)
+
+        editor_split = QSplitter(Qt.Horizontal)
+        self.generated_grid, self.generated_path_label = self._make_editor_pane(
+            "Generated subtitle — read-only", editable=False
+        )
+        self.fixed_grid, self.fixed_path_label = self._make_editor_pane(
+            "_fixed subtitle — editable", editable=True
+        )
+        fixed_pane = QWidget()
+        fixed_layout = QVBoxLayout(fixed_pane)
+        fixed_layout.setContentsMargins(4, 4, 4, 4)
+        fixed_layout.addWidget(QLabel("_fixed subtitle — editable"))
+        self.fixed_path_label = QLabel("Select a video to view its _fixed subtitle.")
+        self.fixed_path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.fixed_path_label.setWordWrap(True)
+        self.fixed_path_label.setFixedHeight(38)
+        fixed_layout.addWidget(self.fixed_path_label)
+        edit_buttons = QHBoxLayout()
+        self.save_fixed_button = QPushButton("Save")
+        self.reload_fixed_button = QPushButton("Reload")
+        self.delete_fixed_button = QPushButton("Delete selected")
+        self.delete_fixed_button.setEnabled(False)
+        self.delete_fixed_button.setToolTip(
+            "Remove the selected cue from the _fixed subtitle file."
+        )
+        edit_buttons.addWidget(self.save_fixed_button)
+        edit_buttons.addWidget(self.reload_fixed_button)
+        edit_buttons.addWidget(self.delete_fixed_button)
+        self.fixed_status_label = QLabel("Edits save only to _fixed.")
+        edit_buttons.addWidget(self.fixed_status_label, 1)
+        fixed_layout.addLayout(edit_buttons)
+        fixed_layout.addWidget(self.fixed_grid, 1)
+        fixed_layout.addWidget(QLabel("Edit selected _fixed caption"))
+        self.fixed_caption_editor = CaptionTextEdit()
+        self.fixed_caption_editor.setPlaceholderText(
+            "Select a _fixed caption to edit it."
+        )
+        self.fixed_caption_editor.setMinimumHeight(86)
+        self.fixed_caption_editor.setMaximumHeight(140)
+        self.fixed_caption_editor.setEnabled(False)
+        fixed_layout.addWidget(self.fixed_caption_editor)
+
+        generated_pane = QWidget()
+        generated_layout = QVBoxLayout(generated_pane)
+        generated_layout.setContentsMargins(4, 4, 4, 4)
+        generated_layout.addWidget(QLabel("Generated subtitle — read-only"))
+        self.generated_path_label = QLabel("Select a video to view its subtitle.")
+        self.generated_path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.generated_path_label.setWordWrap(True)
+        self.generated_path_label.setFixedHeight(38)
+        generated_layout.addWidget(self.generated_path_label)
+        generated_actions = QHBoxLayout()
+        self.copy_generated_button = QPushButton("Copy >>")
+        self.copy_generated_button.setEnabled(False)
+        self.copy_generated_button.setToolTip(
+            "Copy the selected generated cue into the corresponding _fixed row."
+        )
+        generated_actions.addWidget(self.copy_generated_button)
+        self.copy_status_label = QLabel("Select a cue to copy it to _fixed.")
+        generated_actions.addWidget(self.copy_status_label, 1)
+        generated_layout.addLayout(generated_actions)
+        generated_layout.addWidget(self.generated_grid, 1)
+        generated_layout.addWidget(QLabel("OCR crop for selected caption"))
+        self.generated_crop_preview = CropPreview()
+        generated_layout.addWidget(self.generated_crop_preview)
+        editor_split.addWidget(generated_pane)
+        editor_split.addWidget(fixed_pane)
+        editor_split.setStretchFactor(0, 1)
+        editor_split.setStretchFactor(1, 1)
+
+        player_pane = QWidget()
+        player_layout = QVBoxLayout(player_pane)
+        player_layout.setContentsMargins(4, 4, 4, 4)
+        self.video_widget = ClickableVideoWidget(player_pane)
+        self.video_widget.setMinimumHeight(180)
+        player_layout.addWidget(self.video_widget, 1)
+        controls = QHBoxLayout()
+        self.play_pause_button = QPushButton("Play")
+        self.stop_playback_button = QPushButton("Stop")
+        self.play_pause_button.setEnabled(False)
+        self.stop_playback_button.setEnabled(False)
+        self.position_slider = QSlider(Qt.Horizontal)
+        self.position_slider.setRange(0, 0)
+        self.position_slider.setMinimumWidth(120)
+        self.media_time_label = QLabel("00:00 / 00:00")
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(60)
+        self.volume_slider.setMaximumWidth(110)
+        controls.addWidget(self.play_pause_button)
+        controls.addWidget(self.stop_playback_button)
+        controls.addWidget(self.position_slider, 1)
+        controls.addWidget(self.media_time_label)
+        controls.addWidget(QLabel("Volume"))
+        controls.addWidget(self.volume_slider)
+        player_layout.addLayout(controls)
+        self.media_status_label = QLabel("Select a video to play.")
+        player_layout.addWidget(self.media_status_label)
+
+        self.media_player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.audio_output.setVolume(self.volume_slider.value() / 100)
+        self.media_player.setAudioOutput(self.audio_output)
+        self.media_player.setVideoSink(self.video_widget.video_sink)
+
+        right_split = QSplitter(Qt.Vertical)
+        right_split.addWidget(player_pane)
+        right_split.addWidget(editor_split)
+        right_split.setStretchFactor(0, 1)
+        right_split.setStretchFactor(1, 2)
+        right_split.setSizes([400, 560])
+        split.addWidget(right_split)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([820, 1100])
+        main_layout.addWidget(split, 1)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        footer.addWidget(QSizeGrip(main_root))
+        main_layout.addLayout(footer)
+        self.setCentralWidget(main_root)
+
+    def _make_editor_pane(self, title: str, editable: bool):
+        table = QTableWidget(0, 4)
+        table.setHorizontalHeaderLabels(["#", "Start", "End", "Caption"])
+        table.verticalHeader().setVisible(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setWordWrap(True)
+        table.setAlternatingRowColors(True)
+        table.setEditTriggers(
+            QAbstractItemView.EditKeyPressed
+            if editable
+            else QAbstractItemView.NoEditTriggers
+        )
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        table.setColumnWidth(0, 42)
+        table.setColumnWidth(1, 105)
+        table.setColumnWidth(2, 105)
+        return table, QLabel(title)
+
+    def _connect_ui(self) -> None:
+        self.project_browse.clicked.connect(self.choose_project)
+        self.project_file_browse.clicked.connect(self.choose_project_file)
+        for key, button in self.folder_browse_buttons.items():
+            button.clicked.connect(lambda _checked=False, folder_key=key: self.choose_project_folder(folder_key))
+        self.refresh_button.clicked.connect(self.refresh_videos)
+        self.project_edit.editingFinished.connect(self.project_root_changed)
+        self.new_project_action.triggered.connect(self.new_project)
+        self.open_project_action.triggered.connect(self.open_project)
+        self.project_settings_action.triggered.connect(self.open_project_settings)
+        self.ocr_options_action.triggered.connect(self.open_ocr_options)
+        self.training_options_action.triggered.connect(self.open_training_options)
+        self.title_bar.dark_toggle.toggled.connect(self.set_dark_mode)
+        self.video_table.currentCellChanged.connect(lambda *_: self.update_editor())
+        self.video_widget.clicked.connect(self.toggle_video_playback)
+        self.play_pause_button.clicked.connect(self.toggle_video_playback)
+        self.stop_playback_button.clicked.connect(self.stop_video_playback)
+        self.position_slider.sliderMoved.connect(self.media_player.setPosition)
+        self.volume_slider.valueChanged.connect(
+            lambda value: self.audio_output.setVolume(value / 100)
+        )
+        self.media_player.durationChanged.connect(self._player_duration_changed)
+        self.media_player.positionChanged.connect(self._player_position_changed)
+        self.media_player.playbackStateChanged.connect(
+            self._player_playback_state_changed
+        )
+        self.media_player.mediaStatusChanged.connect(
+            self._player_media_status_changed
+        )
+        self.media_player.errorOccurred.connect(self._player_error)
+        self.fixed_caption_editor.textChanged.connect(
+            self.on_fixed_caption_text_changed
+        )
+        self.fixed_caption_editor.editingFinished.connect(
+            lambda: self.save_fixed(show_errors=False)
+        )
+        self.generated_grid.currentCellChanged.connect(
+            lambda row, _column, *_: self._sync_editor_selection(self.fixed_grid, row)
+        )
+        self.fixed_grid.currentCellChanged.connect(
+            lambda row, _column, *_: self._sync_editor_selection(self.generated_grid, row)
+        )
+        self.generated_grid.verticalScrollBar().valueChanged.connect(
+            self.fixed_grid.verticalScrollBar().setValue
+        )
+        self.fixed_grid.verticalScrollBar().valueChanged.connect(
+            self.generated_grid.verticalScrollBar().setValue
+        )
+        self.copy_generated_button.clicked.connect(self.copy_generated_to_fixed)
+        self.output_format.currentIndexChanged.connect(self.refresh_videos)
+        self.output_project.toggled.connect(self.output_location_changed)
+        self.output_next_to.toggled.connect(self.output_location_changed)
+        self.select_all_button.clicked.connect(lambda: self._check_videos(True))
+        self.select_none_button.clicked.connect(lambda: self._check_videos(False))
+        self.select_missing_button.clicked.connect(self.select_missing_videos)
+        self.crop_button.clicked.connect(self.pick_crop)
+        self.engine.currentIndexChanged.connect(self._apply_engine_state)
+        self.reocr_flagged.toggled.connect(self._apply_engine_state)
+        self.engine_settings_button.clicked.connect(self.open_settings)
+        self.surya_settings_button.clicked.connect(self.open_settings)
+        self.reocr_settings_button.clicked.connect(self.open_settings)
+        self.glossary_browse.clicked.connect(self.choose_glossary)
+        self.glossary_clear.clicked.connect(self.glossary.clear)
+        self.llm_correct.toggled.connect(self._apply_llm_state)
+        self.training_browse.clicked.connect(self.choose_training_folder)
+        self.training_dir.editingFinished.connect(self.save_training_folder)
+        self.training_advanced_button.clicked.connect(self.open_settings)
+        self.build_dataset_button.clicked.connect(self.build_training_dataset)
+        self.learn_button.clicked.connect(self.learn_from_subtitles)
+        self.run_button.clicked.connect(self.start_batch)
+        self.stop_button.clicked.connect(self.stop_batch)
+        self.clear_log_button.clicked.connect(self.log.clear)
+        self.save_fixed_button.clicked.connect(lambda: self.save_fixed(show_errors=True))
+        self.reload_fixed_button.clicked.connect(self.reload_fixed)
+        self.delete_fixed_button.clicked.connect(self.delete_fixed_cue)
+        self.fixed_grid.cellChanged.connect(self.on_fixed_cell_changed)
+        self.generated_grid.cellDoubleClicked.connect(
+            lambda row, _column: self.open_video_at_caption(row, from_generated=True)
+        )
+        self.fixed_grid.cellDoubleClicked.connect(
+            lambda row, _column: self.open_video_at_caption(row, from_generated=False)
+        )
+        self._apply_llm_state()
+
+    def _apply_engine_state(self) -> None:
+        engine = self.engine.currentData()
+        self.engine_settings_button.setVisible(engine == "openai")
+        self.surya_settings_button.setVisible(engine == "surya")
+        self.reocr_flagged.setEnabled(engine != "openai")
+        self.reocr_settings_button.setVisible(
+            self.reocr_flagged.isChecked() and engine != "openai"
+        )
+
+    def _apply_llm_state(self) -> None:
+        enabled = self.llm_correct.isChecked()
+        for widget in (self.llm_model, self.llm_host, self.glossary, self.glossary_browse, self.glossary_clear):
+            widget.setEnabled(enabled)
+
+    def open_project_settings(self, new_project: bool = False) -> bool:
+        try:
+            snapshot = self._collect_project_settings()
+        except ValueError:
+            snapshot = dict(self.settings)
+        snapshot_file = self._project_file()
+        if new_project:
+            defaults = default_project_settings(application_root())
+            self._apply_project_settings(
+                defaults, project_settings_path(application_root())
+            )
+            self.project_edit.clear()
+            self.project_name_edit.clear()
+            self.project_file_edit.clear()
+            for edit in self.folder_edits.values():
+                edit.clear()
+            self.training_dir.clear()
+            self._last_project_root = None
+        accepted = self.project_dialog.exec() == QDialog.DialogCode.Accepted
+        if not accepted:
+            self._apply_project_settings(snapshot, snapshot_file)
+        return accepted
+
+    def accept_project_settings(self) -> None:
+        root_text = self.project_edit.text().strip().strip('"')
+        if not root_text:
+            QMessageBox.warning(self, "Project Settings", "Choose a project folder.")
+            return
+        root = Path(root_text).expanduser().resolve()
+        self.project_edit.setText(str(root))
+        if not self.project_name_edit.text().strip():
+            self.project_name_edit.setText(root.name or "Project")
+        if not self.project_file_edit.text().strip():
+            try:
+                self.project_file_edit.setText(
+                    str(project_settings_path(root, self.project_name_edit.text()))
+                )
+            except ValueError as exc:
+                QMessageBox.warning(self, "Project Settings", str(exc))
+                return
+        for key, default_folder in PROJECT_FOLDER_KEYS.items():
+            if not self.folder_edits[key].text().strip():
+                self.folder_edits[key].setText(str(root / default_folder))
+        self.training_dir.setText(self.folder_edits["TrainingDataDir"].text())
+        self._project_settings_load_failed = False
+        if not self._save_project_settings():
+            return
+        path = self._project_file()
+        self._active_project = path
+        self._last_project_root = root
+        self._startup_project_pending = False
+        if self.project_override is None:
+            self._save_settings()
+        self.refresh_videos()
+        self.project_dialog.accept()
+
+    def new_project(self, _checked: bool = False) -> None:
+        self.open_project_settings(new_project=True)
+
+    def open_project(self, _checked: bool = False) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Zimbo project",
+            str(self._project_file()),
+            "Zimbo project (*.json);;JSON files (*.json)",
+        )
+        if not path:
+            return
+        project_file = Path(path)
+        try:
+            values = load_project_settings(project_file)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(
+                self, "Open Project", f"Could not load project file:\n{project_file}\n\n{exc}"
+            )
+            return
+        self._apply_project_settings(values, project_file)
+        self._startup_project_pending = False
+        if self.project_override is None:
+            self._save_settings()
+        self.refresh_videos()
+
+    def open_ocr_options(self, _checked: bool = False) -> None:
+        snapshot = self._collect_project_settings()
+        if self.ocr_dialog.exec() != QDialog.DialogCode.Accepted:
+            self._apply_project_settings(snapshot, self._project_file())
+
+    def accept_ocr_options(self) -> None:
+        if self._save_project_settings():
+            if self.project_override is None:
+                self._save_settings()
+            self.ocr_dialog.accept()
+
+    def open_training_options(self, _checked: bool = False) -> None:
+        snapshot = self._collect_project_settings()
+        if self.training_dialog.exec() != QDialog.DialogCode.Accepted:
+            self._apply_project_settings(snapshot, self._project_file())
+
+    def accept_training_options(self) -> None:
+        self.folder_edits["TrainingDataDir"].setText(self.training_dir.text().strip())
+        if self._save_project_settings():
+            if self.project_override is None:
+                self._save_settings()
+            self.training_dialog.accept()
+
+    def _base(self) -> Path:
+        return Path(self.project_edit.text().strip().strip('"')).expanduser().resolve()
+
+    def _project_file(self) -> Path:
+        text = self.project_file_edit.text().strip().strip('"')
+        value = (
+            Path(text).expanduser()
+            if text
+            else project_settings_path(self._base(), self.project_name_edit.text())
+        )
+        if not value.is_absolute():
+            value = self._base() / value
+        return value.resolve()
+
+    def _project_folders(self) -> dict[str, Path]:
+        folders = {}
+        for key, default_folder in PROJECT_FOLDER_KEYS.items():
+            value = Path(self.folder_edits[key].text().strip().strip('"')).expanduser()
+            if not value.is_absolute():
+                value = self._base() / value
+            folders[default_folder] = value.resolve()
+        return folders
+
+    def _collect_project_settings(self) -> dict:
+        base_text = self.project_edit.text().strip().strip('"')
+        if not base_text:
+            raise ValueError("Choose a project folder.")
+        base = Path(base_text).expanduser().resolve()
+        values = dict(self.settings)
+        values["ProjectFolder"] = str(base)
+        project_name = self.project_name_edit.text().strip()
+        project_json_filename(project_name)
+        values["ProjectName"] = project_name
+        values["ProjectFile"] = str(self._project_file())
+        for key, default_folder in PROJECT_FOLDER_KEYS.items():
+            value_text = self.folder_edits[key].text().strip().strip('"')
+            value = Path(value_text).expanduser() if value_text else base / default_folder
+            if not value.is_absolute():
+                value = base / value
+            value = value.resolve()
+            if not is_within_project(value, base):
+                raise ValueError(f"{key} must be inside the project folder.")
+            values[key] = str(value)
+        values.update(
+            {
+                "SubtitleOutputMode": (
+                    "next_to_video" if self.output_next_to.isChecked() else "project"
+                ),
+                "OutputFormat": self.output_format.currentText(),
+                "Engine": self.engine.currentData(),
+                "Language": self.language.currentData(),
+                "ConsensusFrames": self.consensus.value(),
+                "Fps": self.fps.value(),
+                "LimitSegments": self.limit_segments.value(),
+                "NewVersion": self.new_version.isChecked(),
+                "LlmCorrect": self.llm_correct.isChecked(),
+                "LlmModel": self.llm_model.text().strip(),
+                "LlmHost": self.llm_host.text().strip(),
+                "Glossary": self.glossary.text().strip(),
+                "ReocrFlagged": self.reocr_flagged.isChecked(),
+                "CollectTrainingData": self.training_collect.isChecked(),
+            }
+        )
+        return values
+
+    def _apply_project_settings(self, values: dict, project_file: Path) -> None:
+        app_values = {
+            key: self.settings[key]
+            for key in APP_SETTING_KEYS
+            if key in self.settings
+        }
+        root = Path(values.get("ProjectFolder") or project_file.parent).expanduser().resolve()
+        applied = default_project_settings(root)
+        applied.update(values)
+        applied["ProjectFolder"] = str(root)
+        applied["ProjectFile"] = str(project_file.resolve())
+        self.settings.clear()
+        self.settings.update(app_values)
+        self.settings.update(applied)
+        self.project_edit.setText(str(root))
+        self.project_name_edit.setText(str(applied["ProjectName"]))
+        self.project_file_edit.setText(str(project_file.resolve()))
+        for key in PROJECT_FOLDER_KEYS:
+            self.folder_edits[key].setText(str(applied[key]))
+        self.output_project.setChecked(applied["SubtitleOutputMode"] == "project")
+        self.output_next_to.setChecked(applied["SubtitleOutputMode"] == "next_to_video")
+        self.output_format.setCurrentText(applied["OutputFormat"])
+        self.engine.setCurrentIndex(max(0, self.engine.findData(applied["Engine"])))
+        self.language.setCurrentIndex(max(0, self.language.findData(applied["Language"])))
+        self.consensus.setValue(int(applied["ConsensusFrames"]))
+        self.fps.setValue(float(applied["Fps"]))
+        self.limit_segments.setValue(int(applied["LimitSegments"]))
+        self.new_version.setChecked(bool(applied["NewVersion"]))
+        self.llm_correct.setChecked(bool(applied["LlmCorrect"]))
+        self.llm_model.setText(str(applied["LlmModel"]))
+        self.llm_host.setText(str(applied["LlmHost"]))
+        self.glossary.setText(str(applied["Glossary"]))
+        self.reocr_flagged.setChecked(bool(applied["ReocrFlagged"]))
+        self.training_collect.setChecked(bool(applied["CollectTrainingData"]))
+        self.training_dir.setText(str(applied["TrainingDataDir"]))
+        self.project_label.setText(
+            f"Project: {applied['ProjectName']}  —  {root}"
+        )
+        self._active_project = project_file.resolve()
+        self._last_project_root = root
+        self._project_settings_load_failed = False
+        self._apply_engine_state()
+        self._apply_llm_state()
+
+    def _apply_dark_mode(self, enabled: bool) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        palette = app.style().standardPalette()
+        if enabled:
+            palette.setColor(QPalette.ColorRole.Window, QColor("#202124"))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor("#d7dbe0"))
+            palette.setColor(QPalette.ColorRole.Base, QColor("#202328"))
+            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#292d33"))
+            palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#343a42"))
+            palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#d7dbe0"))
+            palette.setColor(QPalette.ColorRole.Text, QColor("#d7dbe0"))
+            palette.setColor(QPalette.ColorRole.Button, QColor("#363b43"))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#d7dbe0"))
+            palette.setColor(QPalette.ColorRole.BrightText, QColor("#f2f4f7"))
+            palette.setColor(QPalette.ColorRole.Highlight, QColor("#496b8c"))
+            palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#f2f4f7"))
+            palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#939ba5"))
+            app.setStyleSheet(
+                """
+                QWidget { background-color: #25282d; color: #d7dbe0; }
+                QLabel { background-color: transparent; }
+                QLineEdit, QTextEdit, QPlainTextEdit, QComboBox,
+                QSpinBox, QDoubleSpinBox, QTableWidget, QTableView {
+                    background-color: #202328;
+                    color: #d7dbe0;
+                    border: 1px solid #454b54;
+                    selection-background-color: #496b8c;
+                    selection-color: #f2f4f7;
+                }
+                QTableWidget, QTableView {
+                    alternate-background-color: #292d33;
+                }
+                QComboBox::drop-down { border: 0; width: 22px; }
+                QComboBox QAbstractItemView {
+                    background-color: #292d33;
+                    color: #d7dbe0;
+                    selection-background-color: #496b8c;
+                }
+                QPushButton, QToolButton {
+                    background-color: #363b43;
+                    color: #d7dbe0;
+                    border: 1px solid #4a515b;
+                    border-radius: 3px;
+                    padding: 4px 8px;
+                }
+                QPushButton:hover, QToolButton:hover { background-color: #424851; }
+                QPushButton:pressed, QToolButton:pressed { background-color: #303e4d; }
+                QPushButton:disabled, QToolButton:disabled {
+                    background-color: #2b2f35;
+                    color: #858d97;
+                    border-color: #3b4048;
+                }
+                QMenuBar, QMenu { background-color: #292d33; color: #d7dbe0; }
+                QMenuBar::item:selected, QMenu::item:selected {
+                    background-color: #496b8c;
+                }
+                QHeaderView::section {
+                    background-color: #30353d;
+                    color: #c8cdd4;
+                    border: 1px solid #454b54;
+                    padding: 4px;
+                }
+                QGroupBox {
+                    background-color: #25282d;
+                    border: 1px solid #454b54;
+                    border-radius: 3px;
+                    margin-top: 8px;
+                    padding-top: 6px;
+                }
+                QGroupBox::title {
+                    color: #c8cdd4;
+                    subcontrol-origin: margin;
+                    left: 8px;
+                    padding: 0 3px;
+                }
+                QTableCornerButton::section {
+                    background-color: #30353d;
+                    border: 1px solid #454b54;
+                }
+                QCheckBox::indicator, QRadioButton::indicator {
+                    background-color: #202328;
+                    border: 1px solid #747d88;
+                    width: 13px;
+                    height: 13px;
+                }
+                QCheckBox::indicator:checked, QRadioButton::indicator:checked {
+                    background-color: #6b91b5;
+                    border-color: #6b91b5;
+                }
+                QProgressBar {
+                    background-color: #202328;
+                    color: #d7dbe0;
+                    border: 1px solid #454b54;
+                    text-align: center;
+                }
+                QProgressBar::chunk { background-color: #587d9f; }
+                QScrollBar:vertical, QScrollBar:horizontal {
+                    background-color: #25282d;
+                    border: 0;
+                    margin: 0;
+                }
+                QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+                    background-color: #505863;
+                    border-radius: 4px;
+                    min-height: 24px;
+                    min-width: 24px;
+                }
+                QScrollBar::handle:hover { background-color: #626c78; }
+                QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+                QToolTip {
+                    background-color: #343a42;
+                    color: #e0e4e9;
+                    border: 1px solid #59616c;
+                }
+                QSplitter::handle { background-color: #3b4048; }
+                """
+            )
+        else:
+            app.setStyleSheet("")
+        app.setPalette(palette)
+        self.title_bar.set_dark_mode(enabled)
+        self.title_bar.dark_toggle.blockSignals(True)
+        self.title_bar.dark_toggle.setChecked(enabled)
+        self.title_bar.dark_toggle.blockSignals(False)
+
+    def set_dark_mode(self, enabled: bool) -> None:
+        self.settings["DarkMode"] = enabled
+        self._apply_dark_mode(enabled)
+        if self.project_override is None:
+            self._save_settings()
+
+    def _output_folder(self, video_dir: Path) -> Path:
+        if self.output_next_to.isChecked():
+            return video_dir
+        return self._project_folders()["subtitles"]
+
+    def output_location_changed(self) -> None:
+        self.refresh_videos()
+
+    def choose_project(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Choose project folder", self.project_edit.text())
+        if path:
+            self.project_edit.setText(str(Path(path).expanduser().resolve()))
+            self.project_root_changed()
+
+    def choose_project_file(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Choose project file",
+            self.project_file_edit.text()
+            or str(
+                project_settings_path(
+                    self._base(), self.project_name_edit.text()
+                )
+            ),
+            "Zimbo project (*.json);;JSON files (*.json)",
+        )
+        if path:
+            if not path.lower().endswith(".json"):
+                path += ".json"
+            self.project_file_edit.setText(str(Path(path).expanduser().resolve()))
+
+    def choose_project_folder(self, key: str) -> None:
+        edit = self.folder_edits[key]
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose project folder", edit.text() or str(self._base())
+        )
+        if path:
+            edit.setText(str(Path(path).expanduser().resolve()))
+            if key == "TrainingDataDir":
+                self.training_dir.setText(edit.text())
+
+    def project_root_changed(self) -> None:
+        text = self.project_edit.text().strip().strip('"')
+        if not text:
+            return
+        new_root = Path(text).expanduser().resolve()
+        self.project_edit.setText(str(new_root))
+        old_root = self._last_project_root
+        if old_root == new_root:
+            return
+        project_name = self.project_name_edit.text().strip()
+        if not project_name:
+            project_name = new_root.name or "Project"
+            self.project_name_edit.setText(project_name)
+        try:
+            filename = project_json_filename(project_name)
+        except ValueError:
+            filename = project_json_filename(new_root.name or "Project")
+        for key, default_folder in PROJECT_FOLDER_KEYS.items():
+            edit = self.folder_edits[key]
+            current = Path(edit.text().strip().strip('"')).expanduser()
+            if not current.is_absolute() or is_within_project(current, old_root or new_root):
+                relative = (
+                    current.resolve().relative_to(old_root)
+                    if old_root and current.is_absolute() and is_within_project(current, old_root)
+                    else Path(default_folder)
+                )
+                edit.setText(str(new_root / relative))
+        file_text = self.project_file_edit.text().strip().strip('"')
+        if not file_text:
+            self.project_file_edit.setText(str(new_root / filename))
+        else:
+            previous_file = Path(file_text).expanduser()
+            if not previous_file.is_absolute():
+                previous_file = (old_root or new_root) / previous_file
+            if old_root and is_within_project(previous_file, old_root):
+                try:
+                    relative_parent = previous_file.resolve().parent.relative_to(old_root)
+                except ValueError:
+                    relative_parent = Path()
+                self.project_file_edit.setText(
+                    str(new_root / relative_parent / filename)
+                )
+            else:
+                self.project_file_edit.setText(
+                    str(previous_file.parent / filename)
+                )
+        if "TrainingDataDir" in self.folder_edits:
+            self.training_dir.setText(self.folder_edits["TrainingDataDir"].text())
+        self._last_project_root = new_root
+
+    def choose_glossary(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Choose glossary", "", "Text files (*.txt);;All files (*)")
+        if path:
+            self.glossary.setText(str(Path(path).expanduser().resolve()))
+
+    def choose_training_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Choose training-data folder", self.training_dir.text())
+        if path:
+            if not is_within_project(Path(path), self._base()):
+                QMessageBox.warning(
+                    self, "Training data folder",
+                    "Choose a folder inside the selected project folder.",
+                )
+                return
+            normalized = str(Path(path).expanduser().resolve())
+            self.training_dir.setText(normalized)
+            self.folder_edits["TrainingDataDir"].setText(normalized)
+
+    def save_training_folder(self) -> None:
+        path = Path(self.training_dir.text().strip()).expanduser()
+        if not is_within_project(path, self._base()):
+            QMessageBox.warning(
+                self, "Training data folder",
+                "Choose a folder inside the selected project folder.",
+            )
+            self.training_dir.setText(str(self._project_folders()["training_data"]))
+        self.folder_edits["TrainingDataDir"].setText(self.training_dir.text())
+
+    def refresh_videos(self) -> None:
+        folders = self._project_folders()
+        selected_path = self._selected_video_path()
+        self.run_output_paths.clear()
+        self.video_table.blockSignals(True)
+        self.video_table.setRowCount(0)
+        if folders["videos"].is_dir():
+            videos = sorted(
+                (path for path in folders["videos"].iterdir() if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS),
+                key=lambda path: path.name.casefold(),
+            )
+            self.video_table.setRowCount(len(videos))
+            for row, path in enumerate(videos):
+                crop_exists = (folders["crops"] / f"{path.stem}.txt").is_file()
+                output_folder = self._output_folder(path.parent)
+                suffix = self.output_format.currentText().lower()
+                subtitle_exists = latest_versioned_file(output_folder, path.stem, suffix) is not None
+                log_exists = (folders["logs"] / f"{path.stem}.log").is_file()
+                name = QTableWidgetItem(path.name)
+                name.setData(Qt.UserRole, str(path))
+                name.setFlags(name.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                name.setCheckState(Qt.Checked if not subtitle_exists else Qt.Unchecked)
+                self.video_table.setItem(row, 0, name)
+                for col, value in enumerate(("Yes" if crop_exists else "No", "Yes" if subtitle_exists else "No", "Yes" if log_exists else "No"), start=1):
+                    item = QTableWidgetItem(value)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    self.video_table.setItem(row, col, item)
+        self.video_table.blockSignals(False)
+        if selected_path:
+            for row in range(self.video_table.rowCount()):
+                item = self.video_table.item(row, 0)
+                if Path(item.data(Qt.UserRole)) == selected_path:
+                    self.video_table.setCurrentCell(row, 0)
+                    self.video_table.selectRow(row)
+                    break
+        if self.video_table.currentRow() < 0 and self.video_table.rowCount():
+            self.video_table.selectRow(0)
+        if not self.training_dir.text().strip():
+            self.training_dir.setText(str(folders["training_data"]))
+        self.update_editor()
+
+    def _selected_video_path(self) -> Path | None:
+        row = self.video_table.currentRow()
+        if row < 0:
+            return None
+        item = self.video_table.item(row, 0)
+        if not item:
+            return None
+        value = item.data(Qt.UserRole)
+        return Path(value) if value else None
+
+    def _checked_videos(self) -> list[Path]:
+        paths = []
+        for row in range(self.video_table.rowCount()):
+            item = self.video_table.item(row, 0)
+            if item and item.checkState() == Qt.Checked:
+                paths.append(Path(item.data(Qt.UserRole)))
+        return paths
+
+    def _require_python(self, action: str) -> bool:
+        error = python_runtime_error(self.python)
+        if error:
+            QMessageBox.critical(self, action, error)
+            return False
+        return True
+
+    def _check_videos(self, checked: bool) -> None:
+        for row in range(self.video_table.rowCount()):
+            self.video_table.item(row, 0).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+
+    def select_missing_videos(self) -> None:
+        for row in range(self.video_table.rowCount()):
+            missing = self.video_table.item(row, 2).text() == "No"
+            self.video_table.item(row, 0).setCheckState(Qt.Checked if missing else Qt.Unchecked)
+
+    def _selected_output_path(self, video: Path) -> Path | None:
+        if video.name in self.run_output_paths:
+            return self.run_output_paths[video.name]
+        folder = self._output_folder(video.parent)
+        return latest_subtitle(folder, video.stem, self.output_format.currentText().lower())
+
+    def _load_selected_video(self, video: Path | None) -> None:
+        if video == self.current_player_video:
+            return
+        self.current_player_video = video
+        self.video_widget.set_subtitle("")
+        self.video_widget._set_video_frame(QVideoFrame())
+        self.media_player.stop()
+        self.position_slider.setRange(0, 0)
+        self.media_time_label.setText("00:00 / 00:00")
+        if video is None:
+            self.media_player.setSource(QUrl())
+            self.media_status_label.setText("Select a video to play.")
+            self.play_pause_button.setEnabled(False)
+            self.stop_playback_button.setEnabled(False)
+            return
+        self.media_player.setSource(QUrl.fromLocalFile(str(video)))
+        self.media_status_label.setText(f"Ready to play: {video.name}")
+        self.play_pause_button.setEnabled(video.is_file())
+        self.stop_playback_button.setEnabled(video.is_file())
+        if not video.is_file():
+            self.media_status_label.setText(f"Video file not found: {video}")
+
+    def toggle_video_playback(self) -> None:
+        if (
+            self.media_player.playbackState()
+            == QMediaPlayer.PlaybackState.PlayingState
+        ):
+            self.media_player.pause()
+            return
+        duration = self.media_player.duration()
+        if duration and self.media_player.position() >= duration:
+            self.media_player.setPosition(0)
+        self.media_player.play()
+
+    def stop_video_playback(self) -> None:
+        self.media_player.stop()
+        self.media_player.setPosition(0)
+        self._update_player_subtitle(0)
+
+    def _player_duration_changed(self, duration: int) -> None:
+        self.position_slider.setRange(0, duration)
+        self._update_media_time_label(self.media_player.position(), duration)
+
+    def _player_position_changed(self, position: int) -> None:
+        if not self.position_slider.isSliderDown():
+            self.position_slider.setValue(position)
+        self._update_media_time_label(position, self.media_player.duration())
+        self._update_player_subtitle(position)
+
+    def _refresh_fixed_playback_entries(self) -> None:
+        entries = []
+        for row in range(self.fixed_grid.rowCount()):
+            if row + 1 in self.deleted_cues:
+                continue
+            start_item = self.fixed_grid.item(row, 1)
+            end_item = self.fixed_grid.item(row, 2)
+            text_item = self.fixed_grid.item(row, 3)
+            if start_item is None or end_item is None or text_item is None:
+                continue
+            text = text_item.text().strip()
+            if not text or text == "[Deleted]":
+                continue
+            try:
+                start = timestamp_to_seconds(start_item.text())
+                end = timestamp_to_seconds(end_item.text())
+            except ValueError as exc:
+                self._append_log(f"Could not load _fixed playback cue {row + 1}: {exc}")
+                continue
+            if end > start:
+                entries.append((start, end, text))
+        self.fixed_playback_entries = entries
+        self._update_player_subtitle(self.media_player.position())
+
+    def _update_player_subtitle(self, position: int) -> None:
+        position_seconds = position / 1000
+        text = next(
+            (
+                caption
+                for start, end, caption in self.fixed_playback_entries
+                if start <= position_seconds < end
+            ),
+            "",
+        )
+        self.video_widget.set_subtitle(text)
+
+    def _player_media_status_changed(
+        self, status: QMediaPlayer.MediaStatus
+    ) -> None:
+        if self.pending_playback_seek is None or status not in {
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        }:
+            return
+        position = self.pending_playback_seek
+        self.pending_playback_seek = None
+        self.media_player.setPosition(position)
+        self.media_player.play()
+
+    def open_video_at_caption(self, row: int, from_generated: bool) -> None:
+        video = self._selected_video_path()
+        if video is None or not video.is_file():
+            return
+        source_table = self.generated_grid if from_generated else self.fixed_grid
+        start_item = source_table.item(row, 1)
+        if start_item is None:
+            return
+        try:
+            position = int(timestamp_to_seconds(start_item.text()) * 1000)
+        except ValueError as exc:
+            self._append_log(f"Could not seek to subtitle cue: {exc}")
+            return
+        self.pending_playback_seek = position
+        if video != self.current_player_video:
+            self._load_selected_video(video)
+            return
+        status = self.media_player.mediaStatus()
+        if status in {
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        }:
+            self._player_media_status_changed(status)
+
+    def _update_media_time_label(self, position: int, duration: int) -> None:
+        def format_time(milliseconds: int) -> str:
+            seconds = max(0, milliseconds // 1000)
+            hours, seconds = divmod(seconds, 3600)
+            minutes, seconds = divmod(seconds, 60)
+            if hours:
+                return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+            return f"{minutes:02d}:{seconds:02d}"
+
+        self.media_time_label.setText(
+            f"{format_time(position)} / {format_time(duration)}"
+        )
+
+    def _player_playback_state_changed(
+        self, state: QMediaPlayer.PlaybackState
+    ) -> None:
+        self.play_pause_button.setText(
+            "Pause" if state == QMediaPlayer.PlaybackState.PlayingState else "Play"
+        )
+
+    def _player_error(
+        self, _error: QMediaPlayer.Error, error_string: str
+    ) -> None:
+        self.media_status_label.setText(f"Playback error: {error_string}")
+
+    def update_editor(self) -> None:
+        video = self._selected_video_path()
+        self._load_selected_video(video)
+        if video is None:
+            self._clear_editor("Select a video to view its subtitle.")
+            return
+        generated = self._selected_output_path(video)
+        if generated is None:
+            self._clear_editor(f"No subtitle output yet for {video.name}.")
+            return
+        fixed = generated.with_name(f"{generated.stem}_fixed{generated.suffix}")
+        if generated != self.current_generated:
+            self.current_generated = generated
+            self.current_fixed = fixed
+            self.generated_fingerprint = None
+            self.last_fixed_hash = None
+            self.external_hash = None
+            self.prompted_external_hash = None
+            self.fixed_external_conflict = False
+            self.editor_loaded = False
+            self.deleted_cues = {}
+            self.fixed_removed_source_indices.clear()
+            self._set_entries(self.generated_grid, [])
+            self._set_entries(self.fixed_grid, [])
+            self._refresh_selected_caption_views()
+        self.generated_path_label.setText(str(generated))
+        self.fixed_path_label.setText(str(fixed))
+        self.generated_path_label.setToolTip(str(generated))
+        self.fixed_path_label.setToolTip(str(fixed))
+        if not generated.is_file():
+            self.fixed_status_label.setText("Waiting for OCR output…")
+            self.save_fixed_button.setEnabled(False)
+            self.reload_fixed_button.setEnabled(False)
+            return
+        if self.fixed_grid.state() == QAbstractItemView.EditingState:
+            return
+        try:
+            stat = generated.stat()
+        except OSError as exc:
+            self._append_log(f"Could not inspect generated subtitle: {exc}")
+            self.fixed_status_label.setText("Could not inspect subtitle; see the log.")
+            return
+        fingerprint = (stat.st_size, stat.st_mtime_ns)
+        if not self.editor_loaded or fingerprint != self.generated_fingerprint:
+            try:
+                generated_doc = read_document(generated)
+                deleted_cues = load_deleted_cues(self._base(), generated)
+                sync_result = sync_fixed(
+                    generated, fixed, deleted_cues=deleted_cues
+                )
+                fixed_doc = read_document(fixed)
+                fixed_entries = [
+                    dict(entry, _source_index=index)
+                    for index, entry in enumerate(fixed_doc["entries"])
+                ]
+                fixed_entries = align_fixed_entries(
+                    generated_doc["entries"],
+                    fixed_entries,
+                    deleted_cues=deleted_cues,
+                )
+                self.generated_fingerprint = fingerprint
+                self.last_fixed_hash = file_hash(fixed)
+                self.external_hash = None
+                self.prompted_external_hash = None
+                self.fixed_external_conflict = False
+                self.editor_loaded = True
+                self.deleted_cues = deleted_cues
+                self._set_entries(self.generated_grid, generated_doc["entries"])
+                self._set_entries(self.fixed_grid, fixed_entries)
+                self._refresh_fixed_playback_entries()
+                self._align_editor_rows()
+                self._refresh_selected_caption_views()
+                if sync_result["created"]:
+                    self.fixed_status_label.setText("Created from OCR output; edit only in this pane.")
+                elif sync_result["added"]:
+                    self.fixed_status_label.setText(f"Added {sync_result['added']} cue(s); existing edits preserved.")
+                else:
+                    self.fixed_status_label.setText("Edits save only to the _fixed file.")
+                self.save_fixed_button.setEnabled(True)
+                self.reload_fixed_button.setEnabled(True)
+            except Exception as exc:
+                self._append_log(f"Subtitle editor: {exc}")
+                self.fixed_status_label.setText("Could not refresh subtitle; see the log.")
+            return
+        if fixed.is_file() and self.last_fixed_hash:
+            try:
+                disk_hash = file_hash(fixed)
+            except OSError as exc:
+                self._append_log(f"Could not check _fixed file: {exc}")
+                return
+            if disk_hash != self.last_fixed_hash:
+                self.fixed_external_conflict = True
+                self.external_hash = disk_hash
+                message = (
+                    "External changes not loaded. Use Reload to review them."
+                    if self.prompted_external_hash == disk_hash
+                    else "External _fixed changes detected; return to this window to reload."
+                )
+                self.fixed_status_label.setText(message)
+
+    def _clear_editor(self, message: str) -> None:
+        self._cancel_crop_capture()
+        self.current_generated = None
+        self.current_fixed = None
+        self.deleted_cues = {}
+        self.fixed_removed_source_indices.clear()
+        self.fixed_playback_entries = []
+        self.video_widget.set_subtitle("")
+        self.generated_fingerprint = None
+        self.last_fixed_hash = None
+        self.external_hash = None
+        self.prompted_external_hash = None
+        self.fixed_external_conflict = False
+        self.editor_loaded = False
+        self.generated_path_label.setText(message)
+        self.fixed_path_label.setText("")
+        self.fixed_status_label.setText("Select a video to view its _fixed subtitle.")
+        self.copy_status_label.setText("Select a cue to copy it to _fixed.")
+        self.copy_generated_button.setEnabled(False)
+        self.delete_fixed_button.setEnabled(False)
+        self._set_entries(self.generated_grid, [])
+        self._set_entries(self.fixed_grid, [])
+        self.save_fixed_button.setEnabled(False)
+        self.reload_fixed_button.setEnabled(False)
+        self._refresh_selected_caption_views()
+
+    def _set_entries(self, table: QTableWidget, entries: list[dict]) -> None:
+        self.updating_grids = True
+        table.blockSignals(True)
+        table.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
+            values = [str(row + 1), str(entry["start"]), str(entry["end"]), str(entry["text"])]
+            for col, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                if col == 0:
+                    cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    if table is self.fixed_grid:
+                        cell.setData(Qt.UserRole, entry.get("_source_index"))
+                        cell.setData(Qt.UserRole + 1, entry.get("_settings"))
+                table.setItem(row, col, cell)
+            if table is self.fixed_grid and entry.get("_deleted"):
+                self._mark_fixed_row_deleted(row)
+        table.blockSignals(False)
+        self.updating_grids = False
+        if table is self.generated_grid:
+            self.copy_generated_button.setEnabled(False)
+
+    def _mark_fixed_row_deleted(self, row: int) -> None:
+        was_updating = self.updating_grids
+        self.updating_grids = True
+        was_blocked = self.fixed_grid.blockSignals(True)
+        try:
+            for column in range(self.fixed_grid.columnCount()):
+                item = self.fixed_grid.item(row, column)
+                if item is None:
+                    continue
+                item.setForeground(QBrush(QColor("#858d97")))
+                font = item.font()
+                font.setStrikeOut(True)
+                item.setFont(font)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            caption = self.fixed_grid.item(row, 3)
+            if caption is not None:
+                caption.setText("[Deleted]")
+        finally:
+            self.fixed_grid.blockSignals(was_blocked)
+            self.updating_grids = was_updating
+
+    def _align_editor_rows(self) -> None:
+        row_count = max(self.generated_grid.rowCount(), self.fixed_grid.rowCount())
+        for row in range(row_count):
+            heights = [
+                table.sizeHintForRow(row)
+                for table in (self.generated_grid, self.fixed_grid)
+                if row < table.rowCount()
+            ]
+            height = max([30, *heights])
+            for table in (self.generated_grid, self.fixed_grid):
+                if row < table.rowCount():
+                    table.setRowHeight(row, height)
+
+    def _sync_editor_selection(self, target: QTableWidget, row: int) -> None:
+        if row >= 0 and row < target.rowCount() and target.currentRow() != row:
+            target.setCurrentCell(row, 0)
+            target.selectRow(row)
+        fixed_row = self.fixed_grid.currentRow()
+        self.copy_generated_button.setEnabled(
+            row >= 0
+            and row < self.fixed_grid.rowCount()
+            and self.current_fixed is not None
+            and not self.fixed_external_conflict
+        )
+        self.delete_fixed_button.setEnabled(
+            0 <= fixed_row < self.fixed_grid.rowCount()
+            and fixed_row + 1 not in self.deleted_cues
+            and self.current_fixed is not None
+            and not self.fixed_external_conflict
+        )
+        self._refresh_selected_caption_views()
+
+    def _refresh_selected_caption_views(self) -> None:
+        fixed_row = self.fixed_grid.currentRow()
+        fixed_item = (
+            self.fixed_grid.item(fixed_row, 3)
+            if 0 <= fixed_row < self.fixed_grid.rowCount()
+            else None
+        )
+        self.fixed_caption_editor.blockSignals(True)
+        self.fixed_caption_editor.setPlainText(
+            fixed_item.text() if fixed_item is not None else ""
+        )
+        self.fixed_caption_editor.setEnabled(
+            fixed_item is not None
+            and self.current_fixed is not None
+            and self.current_fixed.is_file()
+            and fixed_row + 1 not in self.deleted_cues
+        )
+        self.delete_fixed_button.setEnabled(
+            fixed_item is not None
+            and fixed_row + 1 not in self.deleted_cues
+            and self.current_fixed is not None
+            and not self.fixed_external_conflict
+        )
+        self.fixed_caption_editor.blockSignals(False)
+
+        generated_row = self.generated_grid.currentRow()
+        if (
+            generated_row < 0
+            or generated_row != fixed_row
+            or generated_row >= self.generated_grid.rowCount()
+            or self.current_generated is None
+        ):
+            self.generated_crop_preview.set_placeholder(
+                "Select a generated caption to view its OCR crop."
+            )
+            return
+        self._update_generated_crop_preview(generated_row)
+
+    def _update_generated_crop_preview(self, row: int) -> None:
+        self._cancel_crop_capture()
+        if self.current_generated is None or row < 0:
+            self.generated_crop_preview.set_placeholder(
+                "Select a generated caption to view its OCR crop."
+            )
+            return
+        try:
+            crop_path = load_caption_crop(
+                self._base(), self.current_generated, row + 1
+            )
+        except (OSError, ValueError) as exc:
+            self._append_log(f"Could not load OCR crop metadata: {exc}")
+            self.generated_crop_preview.set_placeholder(
+                "Could not load OCR crop metadata."
+            )
+            return
+        if crop_path is None:
+            video = self._selected_video_path()
+            if (
+                video is not None
+                and self._restore_preview_from_retained_frames(row, video)
+            ):
+                return
+            crop_file = (
+                self._project_folders()["crops"] / f"{video.stem}.txt"
+                if video is not None
+                else None
+            )
+            if video is None or not video.is_file() or crop_file is None or not crop_file.is_file():
+                self.generated_crop_preview.set_placeholder(
+                    "No PNG is available for this caption."
+                )
+                return
+            self._start_crop_capture(row, video, crop_file)
+        elif not self.generated_crop_preview.set_image(crop_path):
+            self._append_log(f"Could not load OCR crop image: {crop_path}")
+            self.generated_crop_preview.set_placeholder(
+                "Could not load the saved OCR crop image."
+            )
+
+    def _restore_preview_from_retained_frames(self, row: int, video: Path) -> bool:
+        if self.current_generated is None:
+            return False
+        frames_dir = self.current_generated.parent / f"_frames_tmp_{video.stem}"
+        if not frames_dir.is_dir():
+            return False
+        start_item = self.generated_grid.item(row, 1)
+        end_item = self.generated_grid.item(row, 2)
+        text_item = self.generated_grid.item(row, 3)
+        if start_item is None or end_item is None or text_item is None:
+            return False
+        try:
+            start = timestamp_to_seconds(start_item.text())
+            end = timestamp_to_seconds(end_item.text())
+            target_frame = round(((start + end) / 2) * self.fps.value()) + 1
+            available_frames = []
+            for frame_path in frames_dir.glob("f_*.png"):
+                match = re.fullmatch(r"f_(\d+)", frame_path.stem)
+                if match:
+                    available_frames.append((int(match.group(1)), frame_path))
+            if not available_frames:
+                return False
+            _frame_number, frame_path = min(
+                available_frames,
+                key=lambda frame: abs(frame[0] - target_frame),
+            )
+            write_caption_crop_mapping(
+                self._base() / "metadata",
+                self.current_generated,
+                video,
+                [(
+                    start,
+                    end,
+                    text_item.text(),
+                    str(frame_path),
+                    row + 1,
+                )],
+            )
+            crop_path = load_caption_crop(
+                self._base(), self.current_generated, row + 1
+            )
+            if crop_path is None or not self.generated_crop_preview.set_image(crop_path):
+                raise OSError("The retained OCR frame could not be loaded.")
+        except (OSError, ValueError) as exc:
+            self._append_log(f"Could not restore retained OCR frame preview: {exc}")
+            self.generated_crop_preview.set_placeholder(
+                "Could not load the retained OCR frame."
+            )
+            return False
+        return True
+
+    def _start_crop_capture(
+        self, row: int, video: Path, crop_file: Path
+    ) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.generated_crop_preview.set_placeholder(
+                "FFmpeg is required to generate a crop preview."
+            )
+            self._append_log(
+                "Could not generate OCR crop preview: ffmpeg was not found on PATH."
+            )
+            return
+        temp_path = None
+        try:
+            crop_values = [
+                int(value.strip())
+                for value in crop_file.read_text(encoding="utf-8").strip().split(",")
+            ]
+            if len(crop_values) != 4:
+                raise ValueError("Crop box must contain x,y,width,height.")
+            x, y, width, height = crop_values
+            if x < 0 or y < 0 or width <= 0 or height <= 0:
+                raise ValueError("Crop box coordinates and dimensions are invalid.")
+            start_item = self.generated_grid.item(row, 1)
+            end_item = self.generated_grid.item(row, 2)
+            text_item = self.generated_grid.item(row, 3)
+            if start_item is None or end_item is None or text_item is None:
+                raise ValueError("Could not read the selected generated subtitle cue.")
+            start_seconds = timestamp_to_seconds(start_item.text())
+            end_seconds = timestamp_to_seconds(end_item.text())
+            midpoint = max(0.0, (start_seconds + end_seconds) / 2)
+            fd, temp_name = tempfile.mkstemp(
+                prefix="zimbo-caption-crop-", suffix=".png"
+            )
+            os.close(fd)
+            temp_path = Path(temp_name)
+            request = {
+                "row": row,
+                "video": video,
+                "subtitle": self.current_generated,
+                "start": start_seconds,
+                "end": end_seconds,
+                "text": text_item.text(),
+                "temp": temp_path,
+            }
+            process = QProcess(self)
+            process.setProgram(ffmpeg)
+            process.setArguments(
+                [
+                    "-y",
+                    "-ss",
+                    str(midpoint),
+                    "-i",
+                    str(video),
+                    "-vf",
+                    f"crop={width}:{height}:{x}:{y}",
+                    "-frames:v",
+                    "1",
+                    str(temp_path),
+                ]
+            )
+            process.finished.connect(
+                lambda code, _status, proc=process, req=request:
+                    self._finish_crop_capture(proc, req, code)
+            )
+            process.errorOccurred.connect(
+                lambda error, proc=process, req=request:
+                    self._crop_capture_error(proc, req, error)
+            )
+            self.crop_request = request
+            self.crop_process = process
+            self.generated_crop_preview.set_placeholder(
+                "Generating OCR crop preview…"
+            )
+            process.start()
+        except (OSError, ValueError) as exc:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+            self.generated_crop_preview.set_placeholder(
+                "Could not generate the OCR crop preview."
+            )
+            self._append_log(f"Could not start OCR crop preview: {exc}")
+
+    def _crop_capture_error(
+        self, process: QProcess, request: dict, error: QProcess.ProcessError
+    ) -> None:
+        if process != self.crop_process or request is not self.crop_request:
+            return
+        if error == QProcess.FailedToStart:
+            self._append_log(
+                f"Could not start FFmpeg for OCR crop preview: {process.errorString()}"
+            )
+            self._finish_crop_capture(process, request, -1)
+
+    def _finish_crop_capture(
+        self, process: QProcess, request: dict, exit_code: int
+    ) -> None:
+        if process != self.crop_process or request is not self.crop_request:
+            return
+        self.crop_process = None
+        self.crop_request = None
+        process.deleteLater()
+        temp_path = request["temp"]
+        if exit_code != 0 or not temp_path.is_file() or temp_path.stat().st_size == 0:
+            error_text = bytes(process.readAllStandardError()).decode(
+                "utf-8", errors="replace"
+            ).strip()
+            if error_text:
+                self._append_log(f"FFmpeg crop extraction failed: {error_text}")
+            self.generated_crop_preview.set_placeholder(
+                "Could not extract this OCR crop from the video."
+            )
+            temp_path.unlink(missing_ok=True)
+            return
+        if (
+            self.current_generated != request["subtitle"]
+            or self._selected_video_path() != request["video"]
+            or self.generated_grid.currentRow() != request["row"]
+        ):
+            temp_path.unlink(missing_ok=True)
+            return
+        try:
+            write_caption_crop_mapping(
+                self._base() / "metadata",
+                request["subtitle"],
+                request["video"],
+                [(
+                    request["start"],
+                    request["end"],
+                    request["text"],
+                    str(temp_path),
+                    request["row"] + 1,
+                )],
+            )
+            crop_path = load_caption_crop(
+                self._base(), request["subtitle"], request["row"] + 1
+            )
+            if crop_path is None or not self.generated_crop_preview.set_image(crop_path):
+                raise OSError("The extracted OCR crop could not be loaded.")
+        except (OSError, ValueError) as exc:
+            self.generated_crop_preview.set_placeholder(
+                "Could not save or display the extracted OCR crop."
+            )
+            self._append_log(f"Could not save OCR crop preview: {exc}")
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _cancel_crop_capture(self) -> None:
+        process = self.crop_process
+        request = self.crop_request
+        self.crop_process = None
+        self.crop_request = None
+        if process is not None:
+            if process.state() != QProcess.NotRunning:
+                process.kill()
+                process.waitForFinished(1000)
+            process.deleteLater()
+        if request is not None:
+            request["temp"].unlink(missing_ok=True)
+
+    def on_fixed_caption_text_changed(self) -> None:
+        if self.updating_grids:
+            return
+        row = self.fixed_grid.currentRow()
+        item = self.fixed_grid.item(row, 3) if row >= 0 else None
+        if item is not None and item.text() != self.fixed_caption_editor.toPlainText():
+            self.updating_grids = True
+            item.setText(self.fixed_caption_editor.toPlainText())
+            self.updating_grids = False
+            self._align_editor_rows()
+            self._refresh_fixed_playback_entries()
+
+    def copy_generated_to_fixed(self) -> None:
+        row = self.generated_grid.currentRow()
+        if row < 0 or row >= self.fixed_grid.rowCount():
+            self.copy_status_label.setText(
+                "The matching _fixed cue row is unavailable; reload the subtitle."
+            )
+            return
+        source_start = self.generated_grid.item(row, 1)
+        source_end = self.generated_grid.item(row, 2)
+        source_text = self.generated_grid.item(row, 3)
+        target_start = self.fixed_grid.item(row, 1)
+        target_end = self.fixed_grid.item(row, 2)
+        target_text = self.fixed_grid.item(row, 3)
+        if (
+            source_start is None
+            or source_end is None
+            or source_text is None
+            or target_start is None
+            or target_end is None
+            or target_text is None
+        ):
+            self.copy_status_label.setText("Could not copy this subtitle cue.")
+            return
+        source_items = (source_start, source_end, source_text)
+        target_items = (target_start, target_end, target_text)
+        if row + 1 in self.deleted_cues:
+            self.restore_deleted_fixed_cue(
+                row,
+                {
+                    "start": source_start.text(),
+                    "end": source_end.text(),
+                    "text": source_text.text(),
+                },
+            )
+            return
+        previous_values = [item.text() for item in target_items]
+        copied_values = [item.text() for item in source_items]
+        self.updating_grids = True
+        for item, value in zip(target_items, copied_values):
+            item.setText(value)
+        self.updating_grids = False
+        self._align_editor_rows()
+        if not self.save_fixed(show_errors=True):
+            self.updating_grids = True
+            for item, value in zip(target_items, previous_values):
+                item.setText(value)
+            self.updating_grids = False
+            self._align_editor_rows()
+            self._refresh_selected_caption_views()
+            return
+        self._refresh_selected_caption_views()
+        self.copy_status_label.setText("Copied cue to the matching _fixed row.")
+
+    def restore_deleted_fixed_cue(self, row: int, entry: dict) -> None:
+        if (
+            self.current_generated is None
+            or self.current_fixed is None
+            or row + 1 not in self.deleted_cues
+        ):
+            return
+        if not self.current_fixed.is_file():
+            self.copy_status_label.setText("There is no _fixed subtitle to restore into.")
+            return
+
+        try:
+            current_hash = file_hash(self.current_fixed)
+            if self.fixed_external_conflict or (
+                self.last_fixed_hash and current_hash != self.last_fixed_hash
+            ):
+                choice = QMessageBox.warning(
+                    self,
+                    "External _fixed changes",
+                    "The _fixed file changed outside this window. Restoring replaces those disk changes. Continue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if choice != QMessageBox.Yes:
+                    self.fixed_external_conflict = True
+                    self.copy_generated_button.setEnabled(False)
+                    return
+
+            fixed_document = read_document(self.current_fixed)
+            insertion_index = len(fixed_document["entries"])
+            for next_row in range(row + 1, self.fixed_grid.rowCount()):
+                index_item = self.fixed_grid.item(next_row, 0)
+                source_index = (
+                    index_item.data(Qt.UserRole) if index_item is not None else None
+                )
+                if isinstance(source_index, int):
+                    insertion_index = source_index
+                    break
+
+            previous_deletions = dict(self.deleted_cues)
+            updated_deletions = dict(previous_deletions)
+            updated_deletions.pop(row + 1)
+            save_deleted_cues(
+                self._base(), self.current_generated, updated_deletions
+            )
+            try:
+                insert_document_entry(
+                    self.current_fixed,
+                    entry,
+                    insertion_index,
+                    expected_sha256=current_hash,
+                )
+            except (OSError, ValueError):
+                save_deleted_cues(
+                    self._base(), self.current_generated, previous_deletions
+                )
+                raise
+
+            self.deleted_cues = updated_deletions
+            self.last_fixed_hash = file_hash(self.current_fixed)
+            self.external_hash = None
+            self.prompted_external_hash = None
+            self.fixed_external_conflict = False
+            self.reload_fixed()
+            if (
+                row < self.fixed_grid.rowCount()
+                and self.fixed_grid.item(row, 3) is not None
+                and self.fixed_grid.item(row, 3).text() != "[Deleted]"
+            ):
+                self.copy_status_label.setText(
+                    "Restored the generated cue to the _fixed subtitle."
+                )
+            else:
+                self.copy_status_label.setText(
+                    "The cue was restored, but the editor could not reload it."
+                )
+        except (OSError, ValueError) as exc:
+            self.copy_status_label.setText(f"Could not restore the deleted cue: {exc}")
+            self._append_log(f"Could not restore deleted cue: {exc}")
+            QMessageBox.critical(self, "Restore _fixed subtitle", str(exc))
+
+    def delete_fixed_cue(self) -> None:
+        row = self.fixed_grid.currentRow()
+        if row < 0 or row >= self.fixed_grid.rowCount():
+            return
+        if self.current_fixed is None or not self.current_fixed.is_file():
+            self.fixed_status_label.setText("There is no _fixed subtitle to edit.")
+            return
+        if row >= self.generated_grid.rowCount():
+            index_item = self.fixed_grid.item(row, 0)
+            source_index = (
+                index_item.data(Qt.UserRole) if index_item is not None else None
+            )
+            if isinstance(source_index, int):
+                self.fixed_removed_source_indices.add(source_index)
+            self.fixed_grid.removeRow(row)
+            if not self.save_fixed(show_errors=True):
+                self.reload_fixed()
+            else:
+                self.fixed_status_label.setText("Deleted the extra _fixed cue.")
+            self._refresh_selected_caption_views()
+            return
+
+        generated_start = self.generated_grid.item(row, 1)
+        generated_end = self.generated_grid.item(row, 2)
+        fixed_start = self.fixed_grid.item(row, 1)
+        fixed_end = self.fixed_grid.item(row, 2)
+        if any(item is None for item in (generated_start, generated_end, fixed_start, fixed_end)):
+            self.fixed_status_label.setText("Could not identify the selected cue.")
+            return
+
+        index = row + 1
+        previous_deletions = dict(self.deleted_cues)
+        updated_deletions = dict(previous_deletions)
+        updated_deletions[index] = {
+            "start": generated_start.text(),
+            "end": generated_end.text(),
+            "fixed_start": fixed_start.text(),
+            "fixed_end": fixed_end.text(),
+        }
+        try:
+            save_deleted_cues(
+                self._base(), self.current_generated, updated_deletions
+            )
+        except (OSError, ValueError) as exc:
+            self.fixed_status_label.setText(f"Could not record cue deletion: {exc}")
+            self._append_log(f"Could not save deleted-cue metadata: {exc}")
+            return
+        self.deleted_cues = updated_deletions
+        self._mark_fixed_row_deleted(row)
+        self._refresh_selected_caption_views()
+        if not self.save_fixed(show_errors=True):
+            self.deleted_cues = previous_deletions
+            try:
+                save_deleted_cues(
+                    self._base(), self.current_generated, previous_deletions
+                )
+            except (OSError, ValueError) as exc:
+                self._append_log(f"Could not roll back deleted-cue metadata: {exc}")
+            self.reload_fixed()
+            return
+        self.fixed_status_label.setText("Deleted from the _fixed subtitle file.")
+
+    def _fixed_entries(self) -> list[dict]:
+        result = []
+        for row in range(self.fixed_grid.rowCount()):
+            if row + 1 in self.deleted_cues:
+                continue
+            result.append(
+                {
+                    "start": self.fixed_grid.item(row, 1).text(),
+                    "end": self.fixed_grid.item(row, 2).text(),
+                    "text": self.fixed_grid.item(row, 3).text(),
+                    "_settings": self.fixed_grid.item(row, 0).data(Qt.UserRole + 1)
+                    or "",
+                }
+            )
+        return result
+
+    def _reindex_fixed_source_rows(self) -> None:
+        source_index = 0
+        was_updating = self.updating_grids
+        self.updating_grids = True
+        was_blocked = self.fixed_grid.blockSignals(True)
+        try:
+            for row in range(self.fixed_grid.rowCount()):
+                index_item = self.fixed_grid.item(row, 0)
+                if index_item is None:
+                    continue
+                if row + 1 in self.deleted_cues:
+                    index_item.setData(Qt.UserRole, None)
+                else:
+                    index_item.setData(Qt.UserRole, source_index)
+                    source_index += 1
+        finally:
+            self.fixed_grid.blockSignals(was_blocked)
+            self.updating_grids = was_updating
+
+    def on_fixed_cell_changed(self, _row: int, _column: int) -> None:
+        if not self.updating_grids:
+            self._align_editor_rows()
+            self._refresh_selected_caption_views()
+            self.save_fixed(show_errors=False)
+
+    def save_fixed(self, show_errors: bool) -> bool:
+        if self.current_fixed is None or not self.current_fixed.is_file():
+            if show_errors:
+                QMessageBox.information(self, "Save _fixed subtitle", "There is no _fixed file to save yet.")
+            return False
+        try:
+            current_hash = file_hash(self.current_fixed)
+            if self.fixed_external_conflict or (
+                self.last_fixed_hash and current_hash != self.last_fixed_hash
+            ):
+                choice = QMessageBox.warning(
+                    self,
+                    "External _fixed changes",
+                    "The _fixed file changed outside this window. Saving replaces those disk changes. Continue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if choice != QMessageBox.Yes:
+                    self.fixed_external_conflict = True
+                    self.copy_generated_button.setEnabled(False)
+                    return False
+            deleted_source_indices = set(self.fixed_removed_source_indices)
+            for row in range(self.fixed_grid.rowCount()):
+                if row + 1 not in self.deleted_cues:
+                    continue
+                index_item = self.fixed_grid.item(row, 0)
+                source_index = (
+                    index_item.data(Qt.UserRole) if index_item is not None else None
+                )
+                if isinstance(source_index, int):
+                    deleted_source_indices.add(source_index)
+            write_document(
+                self.current_fixed,
+                self._fixed_entries(),
+                expected_sha256=current_hash,
+                deleted_indices=deleted_source_indices,
+            )
+            self._reindex_fixed_source_rows()
+            self.fixed_removed_source_indices.clear()
+            self._refresh_fixed_playback_entries()
+            self.last_fixed_hash = file_hash(self.current_fixed)
+            self.external_hash = None
+            self.prompted_external_hash = None
+            self.fixed_external_conflict = False
+            self.fixed_status_label.setText("Saved to the _fixed file.")
+            return True
+        except Exception as exc:
+            self.fixed_status_label.setText(f"Save failed: {exc}")
+            self._append_log(f"Could not save _fixed subtitle: {exc}")
+            if show_errors:
+                QMessageBox.critical(self, "Save _fixed subtitle", str(exc))
+            return False
+
+    def reload_fixed(self) -> None:
+        if (
+            self.current_fixed is None
+            or self.current_generated is None
+            or not self.current_fixed.is_file()
+        ):
+            return
+        try:
+            generated_doc = read_document(self.current_generated)
+            deleted_cues = load_deleted_cues(
+                self._base(), self.current_generated
+            )
+            sync_fixed(
+                self.current_generated,
+                self.current_fixed,
+                deleted_cues=deleted_cues,
+            )
+            read_hash = file_hash(self.current_fixed)
+            fixed_doc = read_document(self.current_fixed)
+            if file_hash(self.current_fixed) != read_hash:
+                raise OSError("_fixed subtitle changed while reloading; retry.")
+            fixed_entries = [
+                dict(entry, _source_index=index)
+                for index, entry in enumerate(fixed_doc["entries"])
+            ]
+            aligned_entries = align_fixed_entries(
+                generated_doc["entries"],
+                fixed_entries,
+                deleted_cues=deleted_cues,
+            )
+            self.deleted_cues = deleted_cues
+            self.fixed_removed_source_indices.clear()
+            self._set_entries(self.fixed_grid, aligned_entries)
+            self._refresh_fixed_playback_entries()
+            self._align_editor_rows()
+            self.last_fixed_hash = read_hash
+            self.external_hash = None
+            self.prompted_external_hash = None
+            self.fixed_external_conflict = False
+            self.fixed_status_label.setText("Reloaded _fixed file from disk.")
+            self._sync_editor_selection(
+                self.fixed_grid, self.generated_grid.currentRow()
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Reload _fixed subtitle", str(exc))
+
+    def check_external_change(self) -> None:
+        if not self.current_fixed or not self.current_fixed.is_file() or not self.last_fixed_hash:
+            return
+        try:
+            current_hash = file_hash(self.current_fixed)
+        except OSError as exc:
+            self._append_log(f"Could not check _fixed file: {exc}")
+            return
+        if current_hash == self.last_fixed_hash:
+            self.external_hash = None
+            self.prompted_external_hash = None
+            self.fixed_external_conflict = False
+            return
+        self.external_hash = current_hash
+        self.fixed_external_conflict = True
+        if self.prompted_external_hash == current_hash:
+            return
+        choice = QMessageBox.question(
+            self,
+            "External subtitle change",
+            "The _fixed subtitle changed outside Zimbo. Reload it now?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if choice == QMessageBox.Yes:
+            self.reload_fixed()
+        else:
+            self.prompted_external_hash = current_hash
+            self.fixed_status_label.setText("External changes not loaded. Use Reload to review them.")
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.WindowStateChange
+            and hasattr(self, "title_bar")
+        ):
+            self.title_bar.sync_window_state()
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self.check_external_change()
+
+    def start_batch(self) -> None:
+        base = self._base()
+        folders = self._project_folders()
+        if not folders["videos"].is_dir():
+            QMessageBox.warning(self, "Run OCR", f"Videos folder not found:\n{folders['videos']}")
+            return
+        videos = self._checked_videos()
+        if not videos:
+            QMessageBox.warning(self, "Run OCR", "Check at least one video first.")
+            return
+        if self.training_collect.isChecked() and not self.training_dir.text().strip():
+            QMessageBox.warning(self, "Run OCR", "Choose a training-data folder.")
+            return
+        if self.training_collect.isChecked() and not is_within_project(
+            Path(self.training_dir.text().strip()), base
+        ):
+            QMessageBox.warning(
+                self, "Run OCR",
+                "Training data must be inside the selected project folder.",
+            )
+            return
+        if self.training_collect.isChecked() and not self._save_project_settings():
+            return
+        if self.engine.currentData() == "surya":
+            checkpoint = self.settings.get("SuryaCheckpoint", "")
+            if checkpoint and not Path(checkpoint).is_dir():
+                QMessageBox.warning(self, "Run OCR", f"Surya checkpoint folder not found:\n{checkpoint}")
+                return
+        if (self.engine.currentData() == "openai" or self.reocr_flagged.isChecked()) and not (
+            self.settings.get("OpenAiApiKey") or os.environ.get("OPENAI_API_KEY")
+        ):
+            QMessageBox.warning(self, "Run OCR", "Configure an OpenAI API key in OCR settings first.")
+            self.open_settings()
+            return
+        runtime_error = python_runtime_error(self.python)
+        if runtime_error:
+            QMessageBox.critical(
+                self,
+                "Python runtime not found",
+                f"The EXE provides the GUI, but OCR requires Python 3.11 and the project's OCR packages.\n\n{runtime_error}",
+            )
+            return
+        powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+        if not powershell:
+            QMessageBox.critical(self, "PowerShell not found", "Windows PowerShell is required to run the batch pipeline.")
+            return
+        missing_tools = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
+        if missing_tools:
+            QMessageBox.critical(
+                self,
+                "FFmpeg tools not found",
+                f"Add these tools to PATH before running OCR:\n{', '.join(missing_tools)}",
+            )
+            return
+
+        self.run_output_paths.clear()
+        fmt = self.output_format.currentText().lower()
+        for video in videos:
+            folder = self._output_folder(video.parent)
+            existing = latest_versioned_file(folder, video.stem, fmt)
+            if self.new_version.isChecked() or existing is None:
+                self.run_output_paths[video.name] = next_versioned_output(folder, video.stem, fmt)
+            else:
+                self.run_output_paths[video.name] = existing
+
+        args = [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(resource_path("Run-Batch.ps1")),
+            "-VideosFolder",
+            str(folders["videos"]),
+            "-CropsFolder",
+            str(folders["crops"]),
+            "-LogsFolder",
+            str(folders["logs"]),
+            "-MetadataFolder",
+            str(base / "metadata"),
+            "-VideoNames",
+            "|" + "|".join(video.name for video in videos) + "|",
+            "-Engine",
+            str(self.engine.currentData()),
+            "-Language",
+            str(self.language.currentData()),
+            "-OutputFormat",
+            fmt,
+            "-ConsensusFrames",
+            str(self.consensus.value()),
+            "-Fps",
+            str(self.fps.value()),
+            "-PythonExe",
+            self.python,
+        ]
+        if self.output_next_to.isChecked():
+            args.append("-OutputNextToVideo")
+        else:
+            args.extend(["-OutputFolder", str(self._output_folder(videos[0].parent))])
+        if self.engine.currentData() == "openai" or self.reocr_flagged.isChecked():
+            args.extend(["-OpenAiModel", self.settings.get("OpenAiModel", "gpt-4o")])
+        if self.reocr_flagged.isChecked():
+            args.append("-ReocrFlagged")
+        if self.limit_segments.value() > 0:
+            args.extend(["-LimitSegments", str(self.limit_segments.value())])
+        if self.engine.currentData() == "surya" and self.settings.get("SuryaInteractiveReview"):
+            args.append("-InteractiveReview")
+        if self.new_version.isChecked():
+            args.append("-Overwrite")
+        if self.llm_correct.isChecked():
+            args.extend(["-LlmCorrect", "-LlmModel", self.llm_model.text().strip(), "-LlmHost", self.llm_host.text().strip()])
+            if self.glossary.text().strip():
+                args.extend(["-Glossary", self.glossary.text().strip()])
+        if self.training_collect.isChecked():
+            args.extend(["-TrainingDataDir", self.training_dir.text().strip()])
+
+        self.log.clear()
+        self.progress.setRange(0, max(1, len(videos)))
+        self.progress.setValue(0)
+        self.current_video_label = ""
+        self.current_stage_label = ""
+        process = QProcess(self)
+        process.setProgram(powershell)
+        process.setArguments(args)
+        process.setWorkingDirectory(str(resource_path(".")))
+        environment = QProcessEnvironment.systemEnvironment()
+        try:
+            environment.insert("MODEL_CACHE_DIR", str(model_cache_path()))
+        except OSError as exc:
+            QMessageBox.critical(self, "Model cache", f"Could not create the model cache folder:\n{exc}")
+            self._set_running(False)
+            return
+        if self.settings.get("OpenAiApiKey"):
+            environment.insert("OPENAI_API_KEY", self.settings["OpenAiApiKey"])
+        checkpoint = self.settings.get("SuryaCheckpoint", "")
+        if self.engine.currentData() == "surya":
+            environment.insert("SURYA_OCR_CHECKPOINT", checkpoint)
+        process.setProcessEnvironment(environment)
+        process.readyReadStandardOutput.connect(lambda: self._read_process_output(process))
+        process.readyReadStandardError.connect(lambda: self._read_process_output(process, True))
+        process.finished.connect(self._batch_finished)
+        process.errorOccurred.connect(self._process_error)
+        self.batch_process = process
+        self._set_running(True)
+        self.status_label.setText("Starting OCR…")
+        process.start()
+        self.update_editor()
+
+    def _read_process_output(self, process: QProcess, stderr: bool = False) -> None:
+        data = process.readAllStandardError() if stderr else process.readAllStandardOutput()
+        text = bytes(data).decode("utf-8", errors="replace")
+        if text:
+            self._append_log(text)
+            self._parse_progress(text)
+            self.update_editor()
+
+    def _parse_progress(self, text: str) -> None:
+        for line in text.splitlines():
+            video_match = VIDEO_LINE.match(line)
+            if video_match and not re.match(r"^[\d.]+%", video_match.group(3)):
+                index, total, name = video_match.groups()
+                self.current_video_label = f"[{index}/{total}] {name}"
+                self.progress.setRange(0, max(1, int(total)))
+                self.progress.setValue(min(int(index), self.progress.maximum()))
+                self._select_video_by_name(name)
+            llm = LLM_LINE.match(line)
+            ocr = OCR_LINE.match(line)
+            reocr = REOCR_LINE.match(line)
+            if llm:
+                self.current_stage_label = f"LLM correct {llm.group(1)}/{llm.group(2)}: {llm.group(3)}"
+            elif ocr:
+                self.current_stage_label = f"OCR {ocr.group(1)}/{ocr.group(2)}: {ocr.group(3)}"
+            elif reocr:
+                self.current_stage_label = f"GPT-4o re-OCR {reocr.group(1)}/{reocr.group(2)}: {reocr.group(3)}"
+            elif line.startswith(("Extracting frames @", "Detecting subtitle segments", "Found ", "After merging", "Running local LLM")):
+                self.current_stage_label = line.strip()
+        if self.current_video_label:
+            self.status_label.setText(self.current_video_label)
+        self.stage_label.setText(self.current_stage_label)
+
+    def _select_video_by_name(self, name: str) -> None:
+        for row in range(self.video_table.rowCount()):
+            if self.video_table.item(row, 0).text() == name:
+                self.video_table.setCurrentCell(row, 0)
+                self.video_table.selectRow(row)
+                self.video_table.scrollToItem(self.video_table.item(row, 0))
+                return
+
+    def _batch_finished(self, exit_code: int, _exit_status) -> None:
+        self._read_process_output(self.batch_process)
+        self._set_running(False)
+        self.status_label.setText("Done." if exit_code == 0 else f"Finished with errors/skips (exit code {exit_code}).")
+        self.stage_label.clear()
+        self.batch_process = None
+        self.refresh_videos()
+
+    def _process_error(self, error) -> None:
+        if self.batch_process and error == QProcess.FailedToStart:
+            QMessageBox.critical(self, "Could not start OCR", self.batch_process.errorString())
+            self._set_running(False)
+
+    def _set_running(self, running: bool) -> None:
+        for widget in (
+            self.project_edit, self.project_browse, self.refresh_button, self.video_table,
+            self.output_project, self.output_next_to, self.output_format, self.engine, self.language,
+            self.consensus, self.fps, self.limit_segments, self.new_version,
+            self.llm_correct, self.llm_model, self.llm_host, self.glossary, self.glossary_browse,
+            self.glossary_clear, self.reocr_flagged, self.training_collect, self.training_dir,
+            self.training_browse, self.build_dataset_button, self.learn_button, self.crop_button,
+            self.run_button,
+        ):
+            widget.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+
+    def stop_batch(self) -> None:
+        if self.batch_process and self.batch_process.state() != QProcess.NotRunning:
+            self.batch_process.kill()
+            self.status_label.setText("Stopping…")
+
+    def _append_log(self, text: str) -> None:
+        self.log.moveCursor(QTextCursor.End)
+        self.log.insertPlainText(text)
+        self.log.ensureCursorVisible()
+
+    def pick_crop(self) -> None:
+        self.crop_queue = self._checked_videos()
+        if not self.crop_queue:
+            QMessageBox.warning(self, "Pick crop", "Check at least one video first.")
+            return
+        if not self._require_python("Pick crop"):
+            return
+        folders = self._project_folders()
+        folders["crops"].mkdir(parents=True, exist_ok=True)
+        self._start_next_crop()
+
+    def _start_next_crop(self, _exit_code: int = 0) -> None:
+        if not self.crop_queue:
+            self.refresh_videos()
+            return
+        video = self.crop_queue.pop(0)
+        crop = self._project_folders()["crops"] / f"{video.stem}.txt"
+        self._start_aux_process(
+            self.python,
+            [str(resource_path("select_crop.py")), str(video), "--out", str(crop)],
+            f"Pick crop: {video.name}",
+            on_finished=self._start_next_crop,
+        )
+
+    def open_settings(self) -> None:
+        dialog = SettingsDialog(self, self.settings)
+        if dialog.exec() == QDialog.Accepted:
+            values = dialog.values()
+            pending_ass = values.pop("_PendingAssDataset", None)
+            pending_train = values.pop("_PendingFineTune", None)
+            dataset_dir = values.get("SuryaDatasetDir", "").strip()
+            if dataset_dir and not is_within_project(Path(dataset_dir), self._base()):
+                QMessageBox.warning(
+                    self, "OCR settings",
+                    "The training dataset must be inside the selected project folder.",
+                )
+                return
+            for key in ("SuryaCheckpoint", "SuryaDatasetDir"):
+                value = values.get(key, "")
+                if value and not Path(value).expanduser().is_absolute():
+                    values[key] = str((self._base() / value).resolve())
+            self.settings.update(values)
+            self._apply_engine_state()
+            if not self._save_settings() or not self._save_project_settings():
+                return
+            if pending_ass:
+                self._build_ass_dataset(pending_ass)
+            if pending_train:
+                self._start_fine_tune(pending_train)
+
+    def _start_aux_process(self, program: str, args: list[str], title: str, on_finished=None) -> None:
+        if self.aux_process and self.aux_process.state() != QProcess.NotRunning:
+            QMessageBox.information(self, "Task running", "Wait for the current auxiliary task to finish.")
+            return
+        process = QProcess(self)
+        process.setProgram(program)
+        process.setArguments(args)
+        process.setWorkingDirectory(str(resource_path(".")))
+        process.readyReadStandardOutput.connect(
+            lambda: self._append_log(bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace"))
+        )
+        process.readyReadStandardError.connect(
+            lambda: self._append_log(bytes(process.readAllStandardError()).decode("utf-8", errors="replace"))
+        )
+        def finish(code, _status):
+            self._append_log(f"\n{title} finished (exit {code}).\n")
+            if self.temp_mapping and self.temp_mapping.exists() and title == "Build training dataset":
+                self.temp_mapping.unlink()
+                self.temp_mapping = None
+            self.aux_process = None
+            if on_finished:
+                on_finished(code)
+
+        def process_error(error):
+            self._append_log(f"\n{title}: {process.errorString()}\n")
+            if error == QProcess.FailedToStart:
+                if self.temp_mapping and self.temp_mapping.exists() and title == "Build training dataset":
+                    self.temp_mapping.unlink()
+                    self.temp_mapping = None
+                self.aux_process = None
+                if on_finished:
+                    on_finished(-1)
+
+        process.finished.connect(finish)
+        process.errorOccurred.connect(process_error)
+        self.aux_process = process
+        self._append_log(f"\n{title}\n")
+        process.start()
+
+    def _build_ass_dataset(self, pair: dict) -> None:
+        if not self._require_python("Build dataset from ASS"):
+            return
+        base = self._base()
+        training_root = Path(
+            self.training_dir.text().strip()
+            or self._project_folders()["training_data"]
+        )
+        if not is_within_project(training_root, base):
+            QMessageBox.warning(
+                self, "Build dataset from ASS",
+                "Training data must be inside the selected project folder.",
+            )
+            return
+        training_root.mkdir(parents=True, exist_ok=True)
+        from datetime import datetime
+
+        output = training_root / f"_dataset_from_ass_{datetime.now():%Y%m%d_%H%M%S}"
+
+        def finish_dataset(exit_code: int) -> None:
+            metadata = output / "metadata.jsonl"
+            if exit_code == 0 and metadata.is_file() and metadata.stat().st_size:
+                self.settings["SuryaDatasetDir"] = str(output)
+                if self._save_project_settings():
+                    QMessageBox.information(self, "ASS dataset", f"Dataset created:\n{output}")
+            else:
+                QMessageBox.warning(
+                    self,
+                    "ASS dataset",
+                    f"Dataset build failed or produced no examples. See the log.\n{output}",
+                )
+
+        self._start_aux_process(
+            self.python,
+            [
+                str(resource_path("build_training_pairs_from_ass.py")),
+                "--videos-dir", str(self._project_folders()["videos"]),
+                "--crops-dir", str(self._project_folders()["crops"]),
+                "--output-dir", str(output),
+                "--ass-file", pair["ass"],
+                "--video-file", pair["video"],
+            ],
+            "Build dataset from ASS",
+            on_finished=finish_dataset,
+        )
+
+    def _start_fine_tune(self, options: dict) -> None:
+        if not self._require_python("Fine-tune Surya"):
+            return
+        training_root = Path(
+            self.training_dir.text().strip()
+            or self._project_folders()["training_data"]
+        )
+        if not is_within_project(Path(options["dataset"]), self._base()) or not is_within_project(
+            training_root, self._base()
+        ):
+            QMessageBox.warning(
+                self, "Fine-tune Surya",
+                "The dataset and fine-tuning output must be inside the selected project folder.",
+            )
+            return
+        prior_versions = []
+        for folder in training_root.glob("surya_v*"):
+            match = re.search(r"_v(\d+)$", folder.name)
+            if folder.is_dir() and match:
+                prior_versions.append(int(match.group(1)))
+        output = training_root / f"surya_v{max(prior_versions, default=0) + 1:03d}"
+        script = str(resource_path("fine_tune_surya.py"))
+        validation_args = [
+            self.python,
+            script,
+            "--dataset-dir",
+            options["dataset"],
+            "--output-dir",
+            str(output),
+            "--max-steps",
+            "0",
+        ]
+        try:
+            validation = subprocess.run(
+                validation_args, capture_output=True, text=True, timeout=60
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            QMessageBox.critical(self, "Fine-tune Surya", f"Could not validate the dataset:\n{exc}")
+            return
+        validation_output = "\n".join(
+            part.strip() for part in (validation.stdout, validation.stderr) if part.strip()
+        )
+        if validation.returncode != 0:
+            QMessageBox.warning(
+                self,
+                "Fine-tune Surya",
+                f"Training dataset validation failed:\n{validation_output}",
+            )
+            return
+        self._append_log(validation_output + "\n")
+        try:
+            gpu_check = subprocess.run(
+                [
+                    self.python,
+                    "-c",
+                    "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            QMessageBox.critical(self, "Fine-tune Surya", f"Could not check the PyTorch runtime:\n{exc}")
+            return
+        if gpu_check.returncode != 0:
+            QMessageBox.critical(
+                self,
+                "Fine-tune Surya",
+                f"Could not check the Python/PyTorch training environment:\n{gpu_check.stderr.strip()}",
+            )
+            return
+        if gpu_check.stdout.strip() != "cuda":
+            choice = QMessageBox.warning(
+                self,
+                "CPU-only fine-tuning",
+                "No CUDA GPU was detected. Fine-tuning may be extremely slow or run out of memory on CPU. Continue anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if choice != QMessageBox.Yes:
+                return
+        self._start_aux_process(
+            self.python,
+            [
+                script,
+                "--dataset-dir", options["dataset"],
+                "--output-dir", str(output),
+                "--epochs", str(options["epochs"]),
+                "--batch-size", str(options["batch_size"]),
+                "--gradient-accumulation", str(options["gradient_accumulation"]),
+                "--learning-rate", str(options["learning_rate"]),
+            ],
+            f"Fine-tune Surya to {output}",
+        )
+
+    def build_training_dataset(self) -> None:
+        base = self._base()
+        folders = self._project_folders()
+        training_dir = Path(self.training_dir.text().strip())
+        if not self._require_python("Build dataset"):
+            return
+        if not is_within_project(training_dir, base):
+            QMessageBox.warning(
+                self, "Build dataset",
+                "Training data must be inside the selected project folder.",
+            )
+            return
+        if not training_dir.is_dir():
+            QMessageBox.warning(self, "Build dataset", "Choose an existing training-data folder and Python runtime.")
+            return
+        if self.aux_process and self.aux_process.state() != QProcess.NotRunning:
+            QMessageBox.information(self, "Task running", "Wait for the current auxiliary task to finish.")
+            return
+        video_dirs = [
+            path for path in training_dir.iterdir()
+            if path.is_dir() and (path / "manifest.jsonl").is_file()
+        ]
+        if not video_dirs:
+            QMessageBox.warning(self, "Build dataset", "No per-video manifest.jsonl found.")
+            return
+        mapping = {}
+        for video_dir in video_dirs:
+            basename = video_dir.name
+            videos = [p for p in folders["videos"].glob("*") if p.is_file() and p.stem == basename]
+            video_dir_path = videos[0].parent if videos else folders["videos"]
+            output = latest_subtitle(
+                self._output_folder(video_dir_path), basename, self.output_format.currentText().lower()
+            )
+            mapping[basename] = str(output) if output else ""
+        temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json", delete=False)
+        with temp:
+            json.dump(mapping, temp, ensure_ascii=False)
+        self.temp_mapping = Path(temp.name)
+        self._start_aux_process(
+            self.python,
+            [
+                str(resource_path("build_training_dataset.py")),
+                "--training-data-dir", str(training_dir),
+                "--mapping", str(self.temp_mapping),
+                "--output-dir", str(training_dir / "_dataset"),
+            ],
+            "Build training dataset",
+        )
+
+    def learn_from_subtitles(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Choose reviewed *_learn subtitles", str(self._project_folders()["subtitles"]),
+            "Learn subtitles (*_learn.srt *_learn.ass)",
+        )
+        if not files:
+            return
+        if any(not is_within_project(Path(path), self._base()) for path in files):
+            QMessageBox.warning(
+                self, "Learn",
+                "Choose reviewed subtitles inside the selected project folder.",
+            )
+            return
+        if any(not Path(path).stem.endswith("_learn") for path in files):
+            QMessageBox.warning(self, "Learn", "Each selected file must end in _learn before its extension.")
+            return
+        if not self._require_python("Learn from subtitles"):
+            return
+        training_root = Path(
+            self.training_dir.text().strip()
+            or self._project_folders()["training_data"]
+        )
+        if not is_within_project(training_root, self._base()):
+            QMessageBox.warning(
+                self, "Learn",
+                "Training data must be inside the selected project folder.",
+            )
+            return
+        training_root.mkdir(parents=True, exist_ok=True)
+        prior_versions = []
+        prior = []
+        for folder in training_root.glob("_learned_dataset_v*"):
+            match = re.search(r"_v(\d+)$", folder.name)
+            if folder.is_dir() and match:
+                prior_versions.append((int(match.group(1)), folder))
+        latest_version = max(prior_versions, default=(0, None), key=lambda item: item[0])
+        version = latest_version[0] + 1
+        out = training_root / f"_learned_dataset_v{version:03d}"
+        args = [
+            str(resource_path("build_learn_dataset.py")),
+            "--subtitle-files", *files,
+            "--videos-dir", str(self._project_folders()["videos"]),
+            "--crops-dir", str(self._project_folders()["crops"]),
+            "--output-dir", str(out),
+        ]
+        seed_dirs = []
+        for seed_name in ("_dataset", "_dataset_from_ass"):
+            seed = training_root / seed_name
+            if (seed / "metadata.jsonl").is_file():
+                seed_dirs.append(seed)
+        configured_dataset = self.settings.get("SuryaDatasetDir")
+        if configured_dataset and (Path(configured_dataset) / "metadata.jsonl").is_file():
+            seed_dirs.append(Path(configured_dataset))
+        if latest_version[1]:
+            seed_dirs.append(latest_version[1])
+        for seed in dict.fromkeys(seed_dirs):
+            args.extend(["--seed-dataset", str(seed)])
+        self._start_aux_process(self.python, args, "Learn from reviewed subtitles")
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._cancel_crop_capture()
+        if self.batch_process and self.batch_process.state() != QProcess.NotRunning:
+            choice = QMessageBox.question(
+                self, "OCR is running", "Stop the current batch and exit?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if choice != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.batch_process.kill()
+            self.batch_process.waitForFinished(3000)
+        if self.aux_process and self.aux_process.state() != QProcess.NotRunning:
+            choice = QMessageBox.question(
+                self, "Task is running", "Stop the current task and exit?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if choice != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.aux_process.kill()
+            self.aux_process.waitForFinished(3000)
+        if self.fixed_caption_editor.hasFocus() and not self.save_fixed(show_errors=True):
+            event.ignore()
+            return
+        if self.temp_mapping and self.temp_mapping.exists():
+            self.temp_mapping.unlink()
+        self.media_player.stop()
+        self.media_player.setSource(QUrl())
+        if self.project_override is None and not self._startup_project_pending:
+            self._save_settings()
+            if not self._project_settings_load_failed:
+                self._save_project_settings()
+        event.accept()
+
+
+def main() -> int:
+    if "--smoke-test" in sys.argv:
+        app = QApplication([])
+        if getattr(sys, "frozen", False):
+            expected_root = Path(sys.executable).resolve().parent.parent.parent
+            if application_root() != expected_root:
+                raise RuntimeError("The packaged app resolved an unexpected project root.")
+            if config_path() != expected_root / ".user-data" / "SubsOCRExtract_Batch" / "config.json":
+                raise RuntimeError("The packaged app resolved an unexpected settings path.")
+            if model_cache_path() != expected_root / "models":
+                raise RuntimeError("The packaged app resolved an unexpected model-cache path.")
+        with tempfile.TemporaryDirectory(prefix="zimbo-gui-test-") as temp_dir:
+            base = Path(temp_dir)
+            welcome = WelcomeDialog()
+            if (
+                welcome.new_project_button.text() != "Create New Project"
+                or welcome.open_project_button.text() != "Open Existing Project…"
+            ):
+                raise RuntimeError("The launch welcome choices are missing.")
+            last_project_path = base / "Previous_zimboproject.json"
+            last_project_path.write_text("{}", encoding="utf-8")
+            last_project_welcome = WelcomeDialog(last_project_path)
+            if not last_project_welcome.open_last_project_button.isEnabled():
+                raise RuntimeError("The welcome window did not enable the last-project choice.")
+            last_project_welcome.choose_last_project()
+            if (
+                last_project_welcome.choice != "open"
+                or last_project_welcome.project_file != last_project_path.resolve()
+            ):
+                raise RuntimeError("The welcome window did not open the remembered project.")
+            welcome.choose_new_project()
+            if welcome.choice != "new":
+                raise RuntimeError("The welcome window failed to choose New Project.")
+            (base / "videos").mkdir()
+            (base / "subtitles").mkdir()
+            (base / "videos" / "Episode.mp4").write_bytes(b"")
+            (base / "subtitles" / "Episode_v001.ass").write_text(
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,A caption\n"
+                "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Second caption\n",
+                encoding="utf-8",
+            )
+            window = MainWindow(project_override=base)
+            if window.new_project_action.text() != "New Project":
+                raise RuntimeError("The Project menu is missing the New Project action.")
+            if window.ocr_dialog.windowTitle() != "OCR Options" or window.training_dialog.windowTitle() != "Training":
+                raise RuntimeError("The Options menu dialogs were not initialized.")
+            if not window.video_toggle.isCheckable() or not window.title_bar.dark_toggle.isCheckable():
+                raise RuntimeError("The collapsible video list or dark-mode switch is unavailable.")
+            if (
+                window.title_bar.close_button.width() != 46
+                or window.title_bar.maximize_button.text() != "\ue922"
+            ):
+                raise RuntimeError("The Windows-style title controls were not initialized.")
+            window.title_bar.toggle_maximized()
+            if window.title_bar.maximize_button.text() != "\ue923":
+                raise RuntimeError("The maximize control did not switch to Restore.")
+            window.title_bar.toggle_maximized()
+            if window.title_bar.maximize_button.text() != "\ue922":
+                raise RuntimeError("The Restore control did not switch back to Maximize.")
+            window.set_dark_mode(True)
+            if (
+                "#25282d" not in app.styleSheet()
+                or "#202124" not in window.title_bar.styleSheet()
+                or "alternate-background-color: #292d33" not in app.styleSheet()
+            ):
+                raise RuntimeError("The dark-mode palette or alternating table colors were not applied.")
+            window.set_dark_mode(False)
+            if "#f3f3f3" not in window.title_bar.styleSheet():
+                raise RuntimeError("The light title-bar colors were not restored.")
+            if window.video_table.rowCount() != 1 or window.generated_grid.rowCount() != 2:
+                raise RuntimeError("The GUI failed to load the sample video and subtitle.")
+            generated_path = window.current_generated
+            fixed_path = window.current_fixed
+            if generated_path is None or fixed_path is None:
+                raise RuntimeError("The GUI did not resolve the sample subtitle paths.")
+            if generated_path.suffix.lower() != ".ass":
+                raise RuntimeError("The GUI failed to fall back to the available subtitle format.")
+            player_source = window.media_player.source().toLocalFile()
+            if not player_source or Path(player_source).resolve() != (
+                base / "videos" / "Episode.mp4"
+            ).resolve():
+                raise RuntimeError("The selected video was not loaded into the player.")
+            if not fixed_path.is_file() or window.fixed_grid.rowCount() != 2:
+                raise RuntimeError("The GUI failed to create and load the sample _fixed subtitle.")
+            window._update_player_subtitle(1500)
+            if window.video_widget.subtitle != "A caption":
+                raise RuntimeError("The active _fixed subtitle was not selected for video display.")
+            window._update_player_subtitle(2500)
+            if window.video_widget.subtitle:
+                raise RuntimeError("The _fixed subtitle remained visible outside its cue timing.")
+            if any(
+                window.generated_grid.rowHeight(row) != window.fixed_grid.rowHeight(row)
+                for row in range(2)
+            ):
+                raise RuntimeError("Generated and _fixed cue row heights are not aligned.")
+            window.generated_grid.setCurrentCell(1, 0)
+            if window.fixed_grid.currentRow() != 1 or not window.copy_generated_button.isEnabled():
+                raise RuntimeError("The generated and _fixed cue rows did not stay aligned.")
+            if (
+                not window.fixed_caption_editor.isEnabled()
+                or window.fixed_caption_editor.toPlainText() != "Second caption"
+            ):
+                raise RuntimeError("The selected _fixed caption was not loaded into its editor.")
+            window._update_generated_crop_preview(1)
+            if window.generated_crop_preview.text() != "No PNG is available for this caption.":
+                raise RuntimeError("The crop preview did not explain that this cue has no PNG.")
+            retained_frames = generated_path.parent / "_frames_tmp_Episode"
+            retained_frames.mkdir()
+            retained_frame = QPixmap(48, 24)
+            retained_frame.fill(QColor("#c84242"))
+            retained_frame_path = retained_frames / "f_000018.png"
+            if not retained_frame.save(str(retained_frame_path)):
+                raise RuntimeError("The GUI smoke test could not create a retained OCR frame.")
+            window._update_generated_crop_preview(1)
+            if window.generated_crop_preview._source_pixmap.isNull():
+                raise RuntimeError("The retained OCR frame was not displayed for its caption.")
+            if load_caption_crop(base, generated_path, 2) is None:
+                raise RuntimeError("The retained OCR frame was not saved to project metadata.")
+            generated_caption = window.generated_grid.item(1, 3)
+            if generated_caption is None:
+                raise RuntimeError("The generated caption row is missing.")
+            generated_caption.setText("Copied caption")
+            window.copy_generated_button.click()
+            if read_document(fixed_path)["entries"][1]["text"] != "Copied caption":
+                raise RuntimeError("The Copy >> action failed to update the matching _fixed cue.")
+            window.fixed_caption_editor.setPlainText("Edited in the caption box")
+            window.save_fixed_button.click()
+            if read_document(fixed_path)["entries"][1]["text"] != "Edited in the caption box":
+                raise RuntimeError("The caption text box did not save its selected _fixed cue.")
+            if read_document(generated_path)["entries"][1]["text"] != "Second caption":
+                raise RuntimeError("Copying a cue changed the read-only generated subtitle.")
+            frame_path = base / "ocr-frame.png"
+            frame = QPixmap(48, 24)
+            frame.fill(QColor("#c84242"))
+            if not frame.save(str(frame_path)):
+                raise RuntimeError("The GUI smoke test could not create its sample OCR crop.")
+            write_caption_crop_mapping(
+                base / "metadata",
+                generated_path,
+                base / "videos" / "Episode.mp4",
+                [
+                    (1.0, 2.0, "A caption", str(frame_path)),
+                    (3.0, 4.0, "Second caption", str(frame_path)),
+                ],
+            )
+            window._update_generated_crop_preview(1)
+            if window.generated_crop_preview._source_pixmap.isNull():
+                raise RuntimeError("The selected generated caption's OCR crop was not displayed.")
+            previous_video_loader = window._load_selected_video
+            window.current_player_video = None
+            window._load_selected_video = lambda _video: None
+            window.open_video_at_caption(1, from_generated=True)
+            window._load_selected_video = previous_video_loader
+            window.current_player_video = base / "videos" / "Episode.mp4"
+            if window.pending_playback_seek != 3000:
+                raise RuntimeError("Double-clicking a subtitle did not seek to its start.")
+            window.fixed_grid.setCurrentCell(0, 0)
+            window.delete_fixed_cue()
+            if (
+                window.fixed_grid.item(0, 3).text() != "[Deleted]"
+                or [entry["text"] for entry in read_document(fixed_path)["entries"]]
+                != ["Edited in the caption box"]
+            ):
+                raise RuntimeError("Deleting a cue did not retain its aligned placeholder and remove it from _fixed.")
+            if window.fixed_external_conflict:
+                raise RuntimeError("Deleting a cue was incorrectly treated as an external file change.")
+            window.reload_fixed()
+            if window.fixed_grid.item(0, 3).text() != "[Deleted]":
+                raise RuntimeError("The deleted cue placeholder did not survive reloading.")
+            window.generated_grid.setCurrentCell(0, 0)
+            if not window.copy_generated_button.isEnabled():
+                raise RuntimeError("Copy >> remained disabled on a deleted cue.")
+            window.copy_generated_button.click()
+            restored_entries = read_document(fixed_path)["entries"]
+            if (
+                [entry["text"] for entry in restored_entries]
+                != ["A caption", "Edited in the caption box"]
+                or 1 in window.deleted_cues
+                or window.fixed_grid.item(0, 3).text() != "A caption"
+            ):
+                raise RuntimeError("Copy >> did not restore the deleted cue in its original position.")
+            window.fixed_grid.setCurrentCell(-1, -1)
+            if window.fixed_caption_editor.isEnabled():
+                raise RuntimeError("The _fixed caption editor remained enabled without a selection.")
+            previous_project_file = base / "config" / "previous-project.json"
+            save_project_settings(
+                previous_project_file, default_project_settings(base)
+            )
+            window.project_name_edit.setText("SmokeProject")
+            project_file = base / "config" / project_json_filename("SmokeProject")
+            videos_folder = base / "media" / "videos"
+            window.project_file_edit.setText(str(previous_project_file))
+            window.folder_edits["VideosFolder"].setText(str(videos_folder))
+            window.folder_edits["LogsFolder"].clear()
+            window.accept_project_settings()
+            if previous_project_file.exists():
+                raise RuntimeError("The previous project JSON was not renamed.")
+            saved_project = load_project_settings(project_file)
+            if saved_project["ProjectName"] != "SmokeProject":
+                raise RuntimeError("The project name was not persisted.")
+            if Path(saved_project["VideosFolder"]) != videos_folder.resolve():
+                raise RuntimeError("The GUI failed to save project-specific folder settings.")
+            if Path(saved_project["LogsFolder"]) != (base / "logs").resolve():
+                raise RuntimeError("The GUI failed to default an omitted project folder.")
+            window.close()
+        print("PySide6 GUI smoke test passed.")
+        return 0
+
+    app = QApplication(sys.argv)
+    while True:
+        welcome = WelcomeDialog(last_project_file_from_settings())
+        if welcome.exec() != QDialog.DialogCode.Accepted:
+            return 0
+        if welcome.choice == "new":
+            window = MainWindow(start_new_project=True)
+            window.showMaximized()
+            if not window.open_project_settings(new_project=True):
+                window.close()
+                continue
+        elif welcome.choice == "open" and welcome.project_file is not None:
+            window = MainWindow(startup_project_file=welcome.project_file)
+            if window._project_settings_load_failed:
+                window.close()
+                continue
+            window.showMaximized()
+        else:
+            continue
+        return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -37,6 +37,10 @@ def _seconds(value, subtitle_format):
     return hours * 3600 + minutes * 60 + seconds + centiseconds / 100
 
 
+def timestamp_to_seconds(value):
+    return _seconds(value, "srt" if "," in value else "ass")
+
+
 def _validate_entries(entries, subtitle_format):
     for index, entry in enumerate(entries, start=1):
         start = str(entry.get("start", ""))
@@ -202,22 +206,28 @@ def _default_ass_field(field, entry, style_name):
     return values.get(name, "")
 
 
-def _format_ass(document, entries):
+def _format_ass(document, entries, deleted_indices=None):
     _validate_entries(entries, "ass")
     lines = document["_text"].splitlines()
     event_format = _ass_event_format(lines)
     indices = {name.casefold(): index for index, name in enumerate(event_format)}
     line_indices = document["line_indices"]
+    deleted_indices = set(deleted_indices or ())
+    if any(index < 0 or index >= len(line_indices) for index in deleted_indices):
+        raise ValueError("Deleted ASS cue index is outside the source subtitle.")
     style_match = re.search(r"(?im)^Style:\s*([^,\r\n]+)", document["_text"])
     style_name = style_match.group(1).strip() if style_match else "Default"
-    dialogue_index = 0
-    for line_index in line_indices:
+    retained_source_indices = [
+        index for index in range(len(line_indices)) if index not in deleted_indices
+    ]
+    for dialogue_index, source_index in enumerate(retained_source_indices):
         if dialogue_index >= len(entries):
             break
+        line_index = line_indices[source_index]
         line = lines[line_index]
         fields = line[len("Dialogue:"):].lstrip().split(",", len(event_format) - 1)
         entry = entries[dialogue_index]
-        original_entry = document["entries"][dialogue_index]
+        original_entry = document["entries"][source_index]
         raw_text = fields[indices["text"]]
         if str(entry["text"]) != original_entry["text"]:
             if re.search(r"\{[^}]*\}", raw_text):
@@ -230,11 +240,14 @@ def _format_ass(document, entries):
         fields[indices["end"]] = str(entry["end"])
         fields[indices["text"]] = raw_text
         lines[line_index] = "Dialogue: " + ",".join(fields)
-        dialogue_index += 1
+    for line_index in sorted(
+        (line_indices[index] for index in deleted_indices), reverse=True
+    ):
+        del lines[line_index]
 
-    if len(entries) > dialogue_index:
+    if len(entries) > len(retained_source_indices):
         new_lines = []
-        for entry in entries[dialogue_index:]:
+        for entry in entries[len(retained_source_indices):]:
             fields = [_default_ass_field(field, entry, style_name) for field in event_format]
             new_lines.append("Dialogue: " + ",".join(fields))
         lines.extend(new_lines)
@@ -243,7 +256,7 @@ def _format_ass(document, entries):
     return newline.join(lines) + (newline if document["_text"].endswith(("\n", "\r")) else "")
 
 
-def write_document(path, entries, expected_sha256=None):
+def write_document(path, entries, expected_sha256=None, deleted_indices=None):
     document = read_document(path)
     if expected_sha256 and _sha256(path) != expected_sha256:
         raise ValueError("Subtitle changed on disk since it was loaded; reload before saving.")
@@ -256,7 +269,54 @@ def write_document(path, entries, expected_sha256=None):
             entries_with_settings.append(entry)
         text = _format_srt(entries_with_settings, document["newline"])
     else:
-        text = _format_ass(document, entries)
+        text = _format_ass(document, entries, deleted_indices=deleted_indices)
+    _atomic_write(path, text, document["has_bom"])
+    return read_document(path)
+
+
+def insert_document_entry(path, entry, index, expected_sha256=None):
+    document = read_document(path)
+    if expected_sha256 and _sha256(path) != expected_sha256:
+        raise ValueError("Subtitle changed on disk since it was loaded; reload before saving.")
+    if index < 0 or index > len(document["entries"]):
+        raise ValueError("Subtitle insertion index is outside the document.")
+    if document["format"] == "srt":
+        entries = list(document["entries"])
+        entries.insert(index, dict(entry))
+        return write_document(path, entries, expected_sha256=expected_sha256)
+
+    _validate_entries([entry], "ass")
+    event_format = document["event_format"]
+    style_match = re.search(r"(?im)^Style:\s*([^,\r\n]+)", document["_text"])
+    style_name = style_match.group(1).strip() if style_match else "Default"
+    fields = [
+        _default_ass_field(field, entry, style_name)
+        for field in event_format
+    ]
+    line = "Dialogue: " + ",".join(fields)
+    lines = document["_text"].splitlines()
+    line_indices = document["line_indices"]
+    if index < len(line_indices):
+        insertion_line = line_indices[index]
+    elif line_indices:
+        insertion_line = line_indices[-1] + 1
+    else:
+        in_events = False
+        insertion_line = len(lines)
+        for line_number, source_line in enumerate(lines):
+            stripped = source_line.strip()
+            if stripped.startswith("["):
+                if in_events:
+                    insertion_line = line_number
+                    break
+                in_events = stripped.casefold() == "[events]"
+            elif in_events and stripped.casefold().startswith("format:"):
+                insertion_line = line_number + 1
+    lines.insert(insertion_line, line)
+    newline = document["newline"]
+    text = newline.join(lines)
+    if document["_text"].endswith(("\n", "\r")):
+        text += newline
     _atomic_write(path, text, document["has_bom"])
     return read_document(path)
 
@@ -289,11 +349,43 @@ def _is_represented(generated_entry, fixed_entries):
     return False
 
 
-def sync_fixed(generated_path, fixed_path):
+def align_fixed_entries(generated_entries, fixed_entries, deleted_cues=None):
+    deleted_cues = deleted_cues or {}
+    remaining = list(fixed_entries)
+    aligned = []
+    for index, generated_entry in enumerate(generated_entries, start=1):
+        if index in deleted_cues:
+            aligned.append({
+                "start": generated_entry["start"],
+                "end": generated_entry["end"],
+                "text": "[Deleted]",
+                "_deleted": True,
+                "_source_index": None,
+            })
+            continue
+        matching_index = next(
+            (
+                fixed_index for fixed_index, fixed_entry in enumerate(remaining)
+                if _is_represented(generated_entry, [fixed_entry])
+            ),
+            None,
+        )
+        if matching_index is None:
+            raise ValueError(
+                f"No _fixed cue corresponds to generated cue {index}."
+            )
+        aligned.append(remaining.pop(matching_index))
+    aligned.extend(remaining)
+    return aligned
+
+
+def sync_fixed(generated_path, fixed_path, deleted_cues=None):
+    deleted_cues = deleted_cues or {}
     generated = read_document(generated_path)
     fixed_path = Path(fixed_path)
     if generated["format"] != fixed_path.suffix.lower().lstrip("."):
         raise ValueError("Generated and _fixed subtitle formats must match.")
+    created = False
     if not fixed_path.exists():
         try:
             with open(fixed_path, "xb") as fixed_stream:
@@ -303,11 +395,13 @@ def sync_fixed(generated_path, fixed_path):
         except FileExistsError:
             pass
         else:
-            return {
-                "created": True,
-                "added": len(generated["entries"]),
-                "entries": _public_entries(read_document(fixed_path)["entries"]),
-            }
+            created = True
+            if not deleted_cues:
+                return {
+                    "created": True,
+                    "added": len(generated["entries"]),
+                    "entries": _public_entries(read_document(fixed_path)["entries"]),
+                }
 
     fixed_hash = _sha256(fixed_path)
     fixed = read_document(fixed_path)
@@ -315,15 +409,41 @@ def sync_fixed(generated_path, fixed_path):
         raise ValueError("_fixed subtitle changed while it was being synchronized; retry.")
     if fixed["format"] != generated["format"]:
         raise ValueError("Existing _fixed subtitle format does not match the generated file.")
-    additions = [
-        entry for entry in generated["entries"]
-        if not _is_represented(entry, fixed["entries"])
+    deleted_fixed_indices = set()
+    for cue in deleted_cues.values():
+        fixed_start = cue.get("fixed_start") or cue.get("start")
+        if not fixed_start:
+            continue
+        target_seconds = timestamp_to_seconds(fixed_start)
+        match = next(
+            (
+                index for index, fixed_entry in enumerate(fixed["entries"])
+                if index not in deleted_fixed_indices and abs(
+                    timestamp_to_seconds(fixed_entry["start"]) - target_seconds
+                ) <= 0.05
+            ),
+            None,
+        )
+        if match is not None:
+            deleted_fixed_indices.add(match)
+    fixed_entries = [
+        entry for index, entry in enumerate(fixed["entries"])
+        if index not in deleted_fixed_indices
     ]
-    if additions:
-        combined = list(fixed["entries"]) + additions
-        write_document(fixed_path, combined, expected_sha256=fixed_hash)
+    additions = [
+        entry for index, entry in enumerate(generated["entries"], start=1)
+        if index not in deleted_cues and not _is_represented(entry, fixed_entries)
+    ]
+    if len(fixed_entries) != len(fixed["entries"]) or additions:
+        combined = fixed_entries + additions
+        write_document(
+            fixed_path,
+            combined,
+            expected_sha256=fixed_hash,
+            deleted_indices=deleted_fixed_indices,
+        )
     return {
-        "created": False,
+        "created": created,
         "added": len(additions),
         "entries": _public_entries(read_document(fixed_path)["entries"]),
     }

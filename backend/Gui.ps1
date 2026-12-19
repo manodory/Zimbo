@@ -49,7 +49,7 @@ function Find-PythonExe {
 $PythonExe = Find-PythonExe
 
 # ---------------------------------------------------------------------
-# OpenAI API key config (persisted outside the repo, under %APPDATA%)
+# OpenAI API key config (persisted in an ignored project-local data folder)
 # ---------------------------------------------------------------------
 #
 # NOTE: these use $global:, not $script:. The Settings dialog's Save/Test/
@@ -59,7 +59,7 @@ $PythonExe = Find-PythonExe
 # variable written inside one of those handlers only updates that private
 # clone and never reaches the real variable here. $global: is a single,
 # un-cloned scope, so it reads/writes the same variable everywhere.
-$global:ConfigDir = Join-Path $env:APPDATA "SubsOCRExtract_Batch"
+$global:ConfigDir = Join-Path $ScriptRoot ".user-data\SubsOCRExtract_Batch"
 $global:ConfigFile = Join-Path $global:ConfigDir "config.json"
 $global:OpenAiApiKey = ""
 $global:OpenAiModel = "gpt-4o"
@@ -347,11 +347,6 @@ $numLimitSeg.Minimum = 0
 $numLimitSeg.Maximum = 100000
 $numLimitSeg.Value = 0
 
-$chkKeepFrames = New-Object System.Windows.Forms.CheckBox
-$chkKeepFrames.Text = "Keep extracted frames"
-$chkKeepFrames.Location = New-Object System.Drawing.Point(405, 57)
-$chkKeepFrames.AutoSize = $true
-
 $chkOverwrite = New-Object System.Windows.Forms.CheckBox
 $chkOverwrite.Text = "Create a new version"
 $chkOverwrite.Location = New-Object System.Drawing.Point(575, 57)
@@ -429,7 +424,7 @@ $btnSettingsReocr.Size = New-Object System.Drawing.Size(130, 23)
 $grpOptions.Controls.AddRange(@(
         $lblEngine, $cmbEngine, $btnSettingsEngine, $btnSuryaSettings, $lblLanguage, $cmbLanguage,
         $lblConsensus, $numConsensus, $lblFps, $numFps,
-        $lblLimitSeg, $numLimitSeg, $chkKeepFrames, $chkOverwrite,
+        $lblLimitSeg, $numLimitSeg, $chkOverwrite,
         $chkLlmCorrect, $lblLlmModel, $txtLlmModel, $lblLlmHost, $txtLlmHost,
         $chkReocrFlagged, $btnSettingsReocr, $lblOutputFormat, $cmbOutputFormat,
         $lblGlossary, $txtGlossary, $btnBrowseGlossary, $btnClearGlossary
@@ -2137,7 +2132,6 @@ $btnRun.Add_Click({
         }
         if ($chkReocrFlagged.Checked) { $argList += "-ReocrFlagged" }
         if ([int]$numLimitSeg.Value -gt 0) { $argList += @("-LimitSegments", [int]$numLimitSeg.Value) }
-        if ($chkKeepFrames.Checked) { $argList += "-KeepFrames" }
         if ((Get-SelectedEngine) -eq "surya" -and $global:SuryaInteractiveReview) {
             $argList += "-InteractiveReview"
         }

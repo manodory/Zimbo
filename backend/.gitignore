@@ -37,3 +37,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+/build/
+/dist/
+/.user-data/
+zimbo_project.json

@@ -18,6 +18,7 @@ from extract_subs import (
     find_segments,
     llm_correct_entries,
     llm_correct_text,
+    main,
     ocr_openai,
     ocr_surya,
     read_srt,
@@ -27,6 +28,29 @@ from fine_tune_surya import validate_dataset
 
 
 class SubtitleColorTests(unittest.TestCase):
+    def test_extracted_ocr_frames_are_always_retained(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = os.path.join(temp_dir, "Episode.mp4")
+            output_path = os.path.join(temp_dir, "Episode_v001.srt")
+            frames_dir = os.path.join(temp_dir, "_frames_tmp_Episode")
+
+            def create_frames(_video, path, *_args, **_kwargs):
+                os.makedirs(path)
+
+            with patch(
+                "sys.argv",
+                ["extract_subs.py", video_path, output_path],
+            ), patch(
+                "extract_subs.extract_frames",
+                side_effect=create_frames,
+            ), patch(
+                "extract_subs.find_segments",
+                return_value=[],
+            ):
+                main()
+
+            self.assertTrue(os.path.isdir(frames_dir))
+
     def test_fine_tuning_dataset_validator_counts_rows_and_images(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = os.path.abspath(temp_dir)

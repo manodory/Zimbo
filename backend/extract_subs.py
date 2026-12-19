@@ -32,6 +32,8 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 from scipy import ndimage
 
+from caption_metadata import write_caption_crop_mapping
+
 os.environ.setdefault(
     "MODEL_CACHE_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"),
@@ -1664,7 +1666,6 @@ def main():
         "--language", choices=["he", "en"], default="he",
         help="Subtitle language to recognize and retain: Hebrew (he) or English (en).",
     )
-    ap.add_argument("--keep-frames", action="store_true")
     ap.add_argument(
         "--resume", action="store_true",
         help="Resume an interrupted run by loading the existing SRT and "
@@ -1746,6 +1747,11 @@ def main():
              "one combined dataset, automatically skipping any line still "
              "flagged with the OCR-uncertain marker.",
     )
+    ap.add_argument(
+        "--metadata-dir", default=None,
+        help="If set, save each kept subtitle cue's representative cropped "
+             "OCR frame and a cue mapping under this project metadata folder.",
+    )
     args = ap.parse_args()
     if args.output_format is None:
         extension = os.path.splitext(args.output_srt)[1].lower().lstrip(".")
@@ -1789,11 +1795,8 @@ def main():
     else:
         crop = CROP
 
-    # Named per-video (not just per-output-folder) so that running
-    # --keep-frames across a multi-video batch that shares one output
-    # folder (e.g. a common "subtitles" folder) never has one video's
-    # frame extraction silently rmtree() a previous video's kept frames
-    # before its own OCR pass even starts.
+    # Keep extracted frames separate per video so a multi-video batch that
+    # shares one output folder never overwrites another video's frames.
     video_basename = os.path.splitext(os.path.basename(args.video))[0]
     frames_dir = os.path.join(
         os.path.dirname(os.path.abspath(args.output_srt)), f"_frames_tmp_{video_basename}"
@@ -1893,9 +1896,14 @@ def main():
     if args.training_data_dir:
         save_training_manifest(args.training_data_dir, video_basename, entries)
 
-    if not args.keep_frames:
-        shutil.rmtree(frames_dir, ignore_errors=True)
-
+    if args.metadata_dir:
+        mapping_path = write_caption_crop_mapping(
+            args.metadata_dir,
+            args.output_srt,
+            args.video,
+            entries,
+        )
+        print(f"Saved subtitle-to-crop mapping to {mapping_path}")
 
 if __name__ == "__main__":
     main()
