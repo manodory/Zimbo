@@ -42,6 +42,25 @@ def probe_duration(video):
     return float(out)
 
 
+def apply_dark_mode(root):
+    colors = {
+        "*background": "#25282d",
+        "*foreground": "#d7dbe0",
+        "*selectBackground": "#496b8c",
+        "*selectForeground": "#f2f4f7",
+        "*activeBackground": "#424851",
+        "*activeForeground": "#f2f4f7",
+        "*troughColor": "#202328",
+        "*highlightColor": "#454b54",
+        "*highlightBackground": "#25282d",
+        "*highlightThickness": "1",
+        "*insertBackground": "#d7dbe0",
+    }
+    for option, value in colors.items():
+        root.option_add(option, value)
+    root.configure(background=colors["*background"])
+
+
 class CropSelector:
     def __init__(self, root, video, duration, initial_time, tmp_dir):
         self.root = root
@@ -93,6 +112,9 @@ class CropSelector:
         tk.Button(
             sample_frame, text="Clear color sample", command=self.clear_color_sample
         ).pack(side="left", padx=4)
+        self.sample_swatch = tk.Label(
+            sample_frame, text=" ", width=3, height=1, relief="solid", borderwidth=1
+        )
         self.sample_status = tk.Label(sample_frame, text="Select a crop before sampling.")
         self.sample_status.pack(side="left", padx=4)
 
@@ -150,6 +172,7 @@ class CropSelector:
         self.subtitle_color = None
         self.sample_var.set(False)
         self.sample_mode = False
+        self._hide_sample_swatch()
         self.sample_button.config(state="normal" if self.box else "disabled")
         self.sample_status.config(
             text="Select a crop before sampling." if not self.box else "No color sampled."
@@ -288,20 +311,32 @@ class CropSelector:
             int(round(statistics.median(channel))) for channel in channels
         )
         self.sample_status.config(
-            text="Sampled fill color: #{:02X}{:02X}{:02X}".format(*self.subtitle_color)
+            text="#{:02X}{:02X}{:02X}".format(*self.subtitle_color)
         )
+        self._show_sample_swatch()
 
     def toggle_sample_mode(self):
         self.sample_mode = self.sample_var.get()
         self.sample_points = []
         if self.sample_mode:
+            self._hide_sample_swatch()
             self.sample_status.config(text="Brush along a letter's solid fill, avoiding its outline.")
         elif self.subtitle_color:
             self.sample_status.config(
-                text="Sampled fill color: #{:02X}{:02X}{:02X}".format(*self.subtitle_color)
+                text="#{:02X}{:02X}{:02X}".format(*self.subtitle_color)
             )
+            self._show_sample_swatch()
         else:
+            self._hide_sample_swatch()
             self.sample_status.config(text="No color sampled.")
+
+    def _show_sample_swatch(self):
+        color = "#{:02X}{:02X}{:02X}".format(*self.subtitle_color)
+        self.sample_swatch.config(background=color)
+        self.sample_swatch.pack(side="left", padx=4, before=self.sample_status)
+
+    def _hide_sample_swatch(self):
+        self.sample_swatch.pack_forget()
 
     def clear_color_sample(self):
         if self.sample_mask is not None:
@@ -313,6 +348,7 @@ class CropSelector:
         self.sample_lines = []
         self.sample_line = None
         if hasattr(self, "sample_status"):
+            self._hide_sample_swatch()
             self.sample_status.config(
                 text="No color sampled." if self.box else "Select a crop before sampling."
             )
@@ -337,6 +373,10 @@ def main():
         "--out", default=None,
         help="Optional file to write the resulting 'x,y,w,h' crop box to.",
     )
+    ap.add_argument(
+        "--dark-mode", action="store_true",
+        help="Use dark colors for the crop selector window.",
+    )
     args = ap.parse_args()
 
     try:
@@ -350,6 +390,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = tk.Tk()
         root.title("Select subtitle crop region")
+        if args.dark_mode:
+            apply_dark_mode(root)
         selector = CropSelector(root, args.video, duration, initial_time, tmp)
         # Grab on slider release (not on every drag tick) to avoid spawning
         # ffmpeg dozens of times per second while scrubbing.

@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from extract_subs import read_ass, read_srt, write_ass, write_srt
 
@@ -56,6 +57,38 @@ class SubtitleFormatTests(unittest.TestCase):
                     writer(path, [(1.0, 2.0, "valid"), (3.0,)])
                 with open(path, "rb") as stream:
                     self.assertEqual(stream.read(), b"previous")
+
+    def test_checkpoint_retries_temporary_windows_file_lock(self):
+        path = os.path.join(self.temp_dir.name, "locked.ass")
+        error = PermissionError("locked")
+        error.winerror = 5
+        real_replace = os.replace
+        calls = []
+
+        def replace_after_lock(source, target):
+            calls.append((source, target))
+            if len(calls) < 3:
+                raise error
+            real_replace(source, target)
+
+        with patch("extract_subs.os.replace", side_effect=replace_after_lock), patch("extract_subs.time.sleep") as sleep:
+            write_ass(path, [(1.0, 2.0, "caption")])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(read_ass(path), [(1.0, 2.0, "caption")])
+
+    def test_permanent_file_lock_preserves_existing_checkpoint(self):
+        path = os.path.join(self.temp_dir.name, "locked.ass")
+        with open(path, "wb") as stream:
+            stream.write(b"previous")
+        error = PermissionError("locked")
+        error.winerror = 5
+        with patch("extract_subs.os.replace", side_effect=error), patch("extract_subs.time.sleep"):
+            with self.assertRaisesRegex(PermissionError, "Close it and resume"):
+                write_ass(path, [(1.0, 2.0, "caption")])
+        with open(path, "rb") as stream:
+            self.assertEqual(stream.read(), b"previous")
+        self.assertEqual(os.listdir(self.temp_dir.name), ["locked.ass"])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,40 @@ from pathlib import Path
 _SRT_TIME = re.compile(r"^(\d+:\d{2}:\d{2},\d{3})\s+-->\s+(\d+:\d{2}:\d{2},\d{3})(.*)$")
 _ASS_TIME = re.compile(r"^\d+:\d{2}:\d{2}\.\d{2}$")
 _IGNORE_HASH = object()
+_RTL_EMBEDDING = "\u202b"
+
+
+OCR_REVIEW_MARKER = "[OCR UNCERTAIN - please review/retype this line]"
+
+ASS_HEADER = (
+    "[Script Info]\n"
+    "Title: OCR subtitles\n"
+    "ScriptType: v4.00+\n"
+    "WrapStyle: 2\n"
+    "ScaledBorderAndShadow: yes\n"
+    "YCbCr Matrix: TV.709\n\n"
+    "[V4+ Styles]\n"
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+    "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+    "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+    "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+    "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,"
+    "&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,30,1\n\n"
+    "[Events]\n"
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+    "MarginV, Effect, Text\n"
+)
+
+
+def strip_rtl_unicode_controls(text):
+    return text.translate(str.maketrans("", "", "\u200f\u202b\u202c"))
+
+
+def fix_rtl_unicode_controls(text):
+    parts = re.split(r"(\r\n|\r|\n)", text)
+    for index in range(0, len(parts), 2):
+        parts[index] = _RTL_EMBEDDING + parts[index].replace(_RTL_EMBEDDING, "")
+    return "".join(parts)
 
 
 def _read_text(path):
@@ -40,6 +74,14 @@ def _seconds(value, subtitle_format):
 
 def timestamp_to_seconds(value):
     return _seconds(value, "srt" if "," in value else "ass")
+
+
+def timestamp_to_ass(value):
+    centiseconds = round(timestamp_to_seconds(value) * 100)
+    hours, remainder = divmod(centiseconds, 360000)
+    minutes, remainder = divmod(remainder, 6000)
+    seconds, fraction = divmod(remainder, 100)
+    return f"{hours}:{minutes:02d}:{seconds:02d}.{fraction:02d}"
 
 
 def _validate_entries(entries, subtitle_format):
@@ -153,6 +195,145 @@ def read_document(path):
     }
 
 
+def validate_document(document):
+    _validate_entries(document["entries"], document["format"])
+
+
+def srt_to_ass_document(document):
+    if document["format"] != "srt":
+        raise ValueError("Only SRT subtitles can be converted to ASS.")
+    _validate_entries(document["entries"], "srt")
+    entries = []
+    for entry in document["entries"]:
+        converted = {
+            "start": timestamp_to_ass(entry["start"]),
+            "end": timestamp_to_ass(entry["end"]),
+            "text": entry["text"],
+        }
+        entries.append(converted)
+    _validate_entries(entries, "ass")
+    lines = []
+    for entry in entries:
+        text = str(entry["text"]).replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
+        if _ass_plain_text(text) != entry["text"]:
+            raise ValueError("An SRT caption contains text that cannot be preserved in ASS.")
+        lines.append(
+            f"Dialogue: 0,{entry['start']},{entry['end']},Default,,0,0,0,,{text}\n"
+        )
+    text = ASS_HEADER + "".join(lines)
+    parsed, event_format, line_indices = _parse_ass(text)
+    return {
+        "path": document["path"], "format": "ass", "entries": parsed,
+        "has_bom": document["has_bom"], "newline": document["newline"], "_text": text,
+        "event_format": event_format, "line_indices": line_indices,
+    }
+
+
+def _ass_styles(document):
+    if document["format"] != "ass":
+        raise ValueError("Subtitle styling is available only for ASS files.")
+    lines = document["_text"].splitlines(keepends=True)
+    in_styles = False
+    fields = None
+    styles = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_styles = stripped.casefold() == "[v4+ styles]"
+        elif in_styles and stripped.casefold().startswith("format:"):
+            if fields is not None:
+                raise ValueError("ASS file contains multiple style formats.")
+            fields = [name.strip().casefold() for name in stripped.split(":", 1)[1].split(",")]
+            if len(fields) != len(set(fields)):
+                raise ValueError("ASS style format contains duplicate fields.")
+        elif in_styles and stripped.casefold().startswith("style:"):
+            if fields is None:
+                raise ValueError("ASS styles have no Format line.")
+            match = re.match(r"^(\s*Style:\s*)(.*?)(\r\n|\n|\r)?$", line, re.IGNORECASE)
+            if not match:
+                raise ValueError("Invalid ASS style line.")
+            values = match.group(2).split(",")
+            if len(values) != len(fields):
+                raise ValueError("ASS style field count does not match its Format line.")
+            styles.append((index, match.group(1), values, match.group(3) or ""))
+    required = {
+        "fontname", "fontsize", "primarycolour", "outlinecolour", "bold", "italic",
+        "alignment", "marginl", "marginr", "marginv",
+    }
+    if not fields or not styles or not required.issubset(fields):
+        raise ValueError("ASS file does not have a supported V4+ style definition.")
+    return lines, fields, styles
+
+
+def _ass_color(value):
+    match = re.fullmatch(r"&H([0-9a-fA-F]{6}|[0-9a-fA-F]{8})&?", value.strip())
+    if not match:
+        raise ValueError(f"Invalid ASS style color: {value!r}")
+    digits = match.group(1).zfill(8)
+    return f"#{digits[6:8]}{digits[4:6]}{digits[2:4]}".upper()
+
+
+def read_ass_style(document):
+    _lines, fields, styles = _ass_styles(document)
+    values = dict(zip(fields, (value.strip() for value in styles[0][2])))
+    try:
+        result = {
+            "fontname": values["fontname"],
+            "fontsize": float(values["fontsize"]),
+            "primarycolour": _ass_color(values["primarycolour"]),
+            "outlinecolour": _ass_color(values["outlinecolour"]),
+            "bold": int(values["bold"]) != 0,
+            "italic": int(values["italic"]) != 0,
+            "alignment": int(values["alignment"]),
+            "marginl": int(values["marginl"]),
+            "marginr": int(values["marginr"]),
+            "marginv": int(values["marginv"]),
+        }
+    except (ValueError, KeyError) as exc:
+        raise ValueError("ASS style contains an invalid value.") from exc
+    if (not result["fontname"] or not 1 <= result["fontsize"] <= 1000
+            or not 1 <= result["alignment"] <= 9
+            or any(not 0 <= result[key] <= 9999 for key in ("marginl", "marginr", "marginv"))):
+        raise ValueError("ASS style contains a value outside the supported range.")
+    return result
+
+
+def update_ass_style(document, style):
+    lines, fields, styles = _ass_styles(document)
+    font = str(style["fontname"]).strip()
+    if not font or any(char in font for char in ",\r\n"):
+        raise ValueError("Font name cannot be empty or contain commas or line breaks.")
+    try:
+        size = float(style["fontsize"])
+        alignment = int(style["alignment"])
+        margins = {key: int(style[key]) for key in ("marginl", "marginr", "marginv")}
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError("Invalid ASS style settings.") from exc
+    if not 1 <= size <= 1000 or not 1 <= alignment <= 9 or any(not 0 <= value <= 9999 for value in margins.values()):
+        raise ValueError("ASS style settings are outside the supported range.")
+    colors = {}
+    for key in ("primarycolour", "outlinecolour"):
+        value = str(style[key])
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+            raise ValueError("Colors must be specified as #RRGGBB.")
+        colors[key] = value[5:7] + value[3:5] + value[1:3]
+    for index, prefix, values, newline in styles:
+        for field, value in {
+            "fontname": font, "fontsize": f"{size:g}", "bold": "-1" if style["bold"] else "0",
+            "italic": "-1" if style["italic"] else "0", "alignment": str(alignment),
+            **{key: str(value) for key, value in margins.items()},
+        }.items():
+            values[fields.index(field)] = value
+        for field, bgr in colors.items():
+            position = fields.index(field)
+            existing = values[position].strip()
+            _ass_color(existing)
+            digits = existing[2:].rstrip("&").zfill(8)
+            values[position] = f"&H{digits[:2]}{bgr.upper()}"
+        lines[index] = prefix + ",".join(values) + newline
+    return dict(document, _text="".join(lines))
+
+
 def _atomic_write(path, text, has_bom, expected_sha256=_IGNORE_HASH):
     path = Path(path)
     prefix = b"\xef\xbb\xbf" if has_bom else b""
@@ -211,6 +392,10 @@ def _default_ass_field(field, entry, style_name):
     return values.get(name, "")
 
 
+class SubtitleInlineFormattingError(ValueError):
+    pass
+
+
 def _format_ass(document, entries, deleted_indices=None):
     _validate_entries(entries, "ass")
     lines = document["_text"].splitlines()
@@ -236,11 +421,19 @@ def _format_ass(document, entries, deleted_indices=None):
         raw_text = fields[indices["text"]]
         if str(entry["text"]) != original_entry["text"]:
             if re.search(r"\{[^}]*\}", raw_text):
-                raise ValueError(
-                    f"Cue {dialogue_index + 1} has ASS inline formatting. "
-                    "Edit its text in Subtitle Edit to preserve that formatting."
-                )
-            raw_text = str(entry["text"]).replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
+                if str(entry["text"]) != fix_rtl_unicode_controls(original_entry["text"]):
+                    raise SubtitleInlineFormattingError(
+                        f"Cue {dialogue_index + 1} has ASS inline formatting. "
+                        "Edit its text in Subtitle Edit to preserve that formatting."
+                    )
+                parts = re.split(r"(\\[Nn])", raw_text)
+                for index in range(0, len(parts), 2):
+                    parts[index] = fix_rtl_unicode_controls(parts[index])
+                raw_text = "".join(parts)
+                if _ass_plain_text(raw_text) != str(entry["text"]):
+                    raise ValueError(f"Cannot safely apply RTL controls to ASS cue {dialogue_index + 1}.")
+            else:
+                raw_text = str(entry["text"]).replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
         fields[indices["start"]] = str(entry["start"])
         fields[indices["end"]] = str(entry["end"])
         fields[indices["text"]] = raw_text
@@ -351,7 +544,10 @@ def write_staged_document(document, path, entries, expected_sha256):
         )
         text = _format_ass(template, entries)
     _atomic_write(path, text, document["has_bom"], expected_sha256=expected_sha256)
-    return read_document(path)
+    saved = read_document(path)
+    payload = (b"\xef\xbb\xbf" if document["has_bom"] else b"") + text.encode("utf-8")
+    saved["_written_sha256"] = hashlib.sha256(payload).hexdigest()
+    return saved
 
 
 def insert_document_entry(path, entry, index, expected_sha256=None):
@@ -416,22 +612,41 @@ def _public_document(document):
     }
 
 
+def _timings_match(start, fixed_start, fixed_end):
+    return abs(start - fixed_start) <= 0.05 or fixed_start - 0.75 <= start <= fixed_end + 0.75
+
+
 def _is_represented(generated_entry, fixed_entries):
-    start = _seconds(generated_entry["start"], "ass" if "." in generated_entry["start"] else "srt")
+    start = timestamp_to_seconds(generated_entry["start"])
     for fixed_entry in fixed_entries:
-        fixed_format = "ass" if "." in fixed_entry["start"] else "srt"
-        fixed_start = _seconds(fixed_entry["start"], fixed_format)
-        fixed_end = _seconds(fixed_entry["end"], fixed_format)
-        if abs(start - fixed_start) <= 0.05:
-            return True
-        if fixed_start - 0.75 <= start <= fixed_end + 0.75:
+        fixed_start = timestamp_to_seconds(fixed_entry["start"])
+        fixed_end = timestamp_to_seconds(fixed_entry["end"])
+        if _timings_match(start, fixed_start, fixed_end):
             return True
     return False
 
 
-def align_fixed_entries(generated_entries, fixed_entries, deleted_cues=None, allow_missing=False):
+def align_fixed_entries(generated_entries, fixed_entries, deleted_cues=None, allow_missing=False, populate_rtl=False):
     deleted_cues = deleted_cues or {}
-    remaining = list(fixed_entries)
+    candidates = []
+    fixed_times = [
+        (timestamp_to_seconds(entry["start"]), timestamp_to_seconds(entry["end"]))
+        for entry in fixed_entries
+    ]
+    for generated_index, generated_entry in enumerate(generated_entries):
+        if generated_index + 1 in deleted_cues:
+            continue
+        start = timestamp_to_seconds(generated_entry["start"])
+        for fixed_index, (fixed_start, fixed_end) in enumerate(fixed_times):
+            if _timings_match(start, fixed_start, fixed_end):
+                distance = abs(start - fixed_start)
+                candidates.append((distance, generated_index, fixed_index))
+    matches = {}
+    used_fixed = set()
+    for _distance, generated_index, fixed_index in sorted(candidates):
+        if generated_index not in matches and fixed_index not in used_fixed:
+            matches[generated_index] = fixed_index
+            used_fixed.add(fixed_index)
     aligned = []
     for index, generated_entry in enumerate(generated_entries, start=1):
         if index in deleted_cues:
@@ -444,22 +659,19 @@ def align_fixed_entries(generated_entries, fixed_entries, deleted_cues=None, all
                 "_settings": deleted_cues[index].get("_settings", ""),
             })
             continue
-        matching_index = next(
-            (
-                fixed_index for fixed_index, fixed_entry in enumerate(remaining)
-                if _is_represented(generated_entry, [fixed_entry])
-            ),
-            None,
-        )
+        matching_index = matches.get(index - 1)
         if matching_index is None:
             if not allow_missing:
                 raise ValueError(
                     f"No _fixed cue corresponds to generated cue {index}."
                 )
-            aligned.append(dict(generated_entry, _source_index=None))
+            entry = dict(generated_entry, _source_index=None)
+            if populate_rtl:
+                entry["text"] = fix_rtl_unicode_controls(entry["text"])
+            aligned.append(entry)
         else:
-            aligned.append(remaining.pop(matching_index))
-    aligned.extend(remaining)
+            aligned.append(fixed_entries[matching_index])
+    aligned.extend(entry for index, entry in enumerate(fixed_entries) if index not in used_fixed)
     return aligned
 
 

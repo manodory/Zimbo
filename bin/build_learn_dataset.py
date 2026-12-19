@@ -12,6 +12,7 @@ from pathlib import Path
 
 from build_training_pairs_from_ass import load_crop, parse_ass
 from extract_subs import OCR_REVIEW_MARKER, get_video_resolution, read_srt, run
+from subtitle_editor_io import strip_rtl_unicode_controls
 
 
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".avi", ".mov", ".wmv", ".mpg", ".mpeg")
@@ -127,6 +128,7 @@ def build_dataset(subtitle_files, videos_dir: Path, crops_dir: Path,
             source_id = f"{source_stem}_{path_digest}"
             added = 0
             for entry_index, (start, end, text) in enumerate(entries, start=1):
+                text = strip_rtl_unicode_controls(text)
                 if text.startswith(OCR_REVIEW_MARKER):
                     report.append(f"[skip] {subtitle_path.name} cue {entry_index}: still marked for review")
                     continue

@@ -35,12 +35,14 @@ from extract_subs import (
     OCR_REVIEW_MARKER,
     _has_selected_language,
     _looks_garbled,
+    emit_range_checkpoint,
     fmt_ts,
     ocr_openai,
     read_subtitles,
     run,
     write_subtitles,
 )
+from subtitle_editor_io import strip_rtl_unicode_controls
 
 SRT_TIME_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> (\d{2}):(\d{2}):(\d{2}),(\d{3})")
 
@@ -78,7 +80,7 @@ def write_srt(path, entries):
 
 
 def is_flagged(entry):
-    first_line = entry["text"].split("\n", 1)[0].strip()
+    first_line = strip_rtl_unicode_controls(entry["text"].split("\n", 1)[0]).strip()
     return first_line == OCR_REVIEW_MARKER
 
 
@@ -126,6 +128,7 @@ def main():
     ap.add_argument("--language", choices=["he", "en"], default="he")
     ap.add_argument("--openai-model", default="gpt-4o")
     ap.add_argument("--consensus-frames", type=int, default=3)
+    ap.add_argument("--notify-checkpoints", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     crop = tuple(int(v) for v in args.crop.split(","))
@@ -199,6 +202,13 @@ def main():
                 print(f"[GPT4o reocr {n}/{len(flagged)}] entry {i + 1}: fixed -> {new_text!r}")
                 entries[i]["text"] = new_text
                 fixed += 1
+                if args.notify_checkpoints:
+                    write_subtitles(
+                        args.srt_path,
+                        [(entry["start"], entry["end"], entry["text"]) for entry in entries],
+                        subtitle_format,
+                    )
+                    emit_range_checkpoint(args.srt_path)
             else:
                 print(f"[GPT4o reocr {n}/{len(flagged)}] entry {i + 1}: still uncertain after GPT-4o re-OCR.")
                 entries[i]["text"] = OCR_REVIEW_MARKER

@@ -17,6 +17,7 @@ Usage:
 """
 import argparse
 import gc
+import hashlib
 import json
 import os
 import tempfile
@@ -35,6 +36,9 @@ from PIL import Image, ImageFilter, ImageOps
 from scipy import ndimage
 
 from caption_metadata import write_caption_crop_mapping
+from subtitle_editor_io import (
+    ASS_HEADER, OCR_REVIEW_MARKER, SubtitleInlineFormattingError, read_document, timestamp_to_seconds, write_staged_document,
+)
 
 os.environ.setdefault(
     "MODEL_CACHE_DIR",
@@ -405,12 +409,13 @@ def _get_surya_predictors():
 
 
 def _ocr_surya_single_with_confidence(image_path: str, min_confidence: float = 0.4,
-                                      subtitle_color=None) -> tuple[str, float]:
+                                      subtitle_color=None, recognition_batch_size: int | None = None) -> tuple[str, float]:
     prep_path = preprocess_for_vision(image_path, subtitle_color=subtitle_color)
     img = Image.open(prep_path).convert("RGB")
     os.remove(prep_path)
     rec, det = _get_surya_predictors()
-    preds = rec([img], task_names=["ocr_with_boxes"], det_predictor=det)
+    preds = rec([img], task_names=["ocr_with_boxes"], det_predictor=det,
+                recognition_batch_size=recognition_batch_size)
     lines = [
         (ln.text.strip(), float(ln.confidence))
         for ln in preds[0].text_lines
@@ -434,7 +439,60 @@ def ocr_surya_single(image_path: str, min_confidence: float = 0.4,
     return text
 
 
-def ocr_surya(image_paths, subtitle_color=None) -> str:
+def _surya_consensus_text(text: str) -> str:
+    text = " ".join(text.split())
+    return re.sub(r"(?<=[?!])[ \t]*[=\-–—][ \t]*(?=[^\W\d_])", " -", text)
+
+
+def _surya_hebrew_exclamation_consensus(readings, sampled_frame_count):
+    if len(readings) < 3:
+        return ""
+    tokenized = []
+    for text, _confidence in readings:
+        lines = text.splitlines()
+        words = [
+            (re.sub(r"^\s*[-–—]\s*", "", line) if index else line).split()
+            for index, line in enumerate(lines)
+        ]
+        tokenized.append(words)
+    shape = [len(line) for line in tokenized[0]]
+    if any([len(line) for line in words] != shape for words in tokenized):
+        return ""
+
+    required_votes = sampled_frame_count // 2 + 1
+    expected = []
+    saw_confusion = False
+    for line_index, word_count in enumerate(shape):
+        expected_line = []
+        for word_index in range(word_count):
+            words = [lines[line_index][word_index] for lines in tokenized]
+            choices = set(words)
+            if len(choices) == 1:
+                expected_line.append(words[0])
+                continue
+            exclamations = [word for word in choices if word.endswith("!")]
+            if len(choices) != 2 or len(exclamations) != 1:
+                return ""
+            winner = exclamations[0]
+            base = winner[:-1]
+            if (not re.fullmatch(r"[\u05d0-\u05ea]+", base)
+                    or base + "י" not in choices
+                    or words.count(winner) < required_votes):
+                return ""
+            expected_line.append(winner)
+            saw_confusion = True
+        expected.append(expected_line)
+    if not saw_confusion:
+        return ""
+    matches = [
+        reading for reading, words in zip(readings, tokenized)
+        if words == expected
+    ]
+    return max(matches, key=lambda reading: reading[1])[0] if matches else ""
+
+
+def ocr_surya(image_paths, subtitle_color=None, recognition_batch_size: int | None = None,
+              consensus_selector=None) -> str:
     """OCR segment frames with Surya and return only a majority-supported read.
 
     A high confidence score from one frame is not enough to override
@@ -444,7 +502,9 @@ def ocr_surya(image_paths, subtitle_color=None) -> str:
         image_paths = [image_paths]
     sampled_frame_count = len(image_paths)
     readings = [
-        _ocr_surya_single_with_confidence(p, subtitle_color=subtitle_color)
+        _ocr_surya_single_with_confidence(
+            p, subtitle_color=subtitle_color, recognition_batch_size=recognition_batch_size
+        )
         for p in image_paths
     ]
     readings = [(text, confidence) for text, confidence in readings if text]
@@ -458,8 +518,8 @@ def ocr_surya(image_paths, subtitle_color=None) -> str:
     clusters = []  # Each cluster contains (text, confidence) readings.
     for reading in readings:
         for cluster in clusters:
-            cluster_text = " ".join(cluster[0][0].split())
-            reading_text = " ".join(reading[0].split())
+            cluster_text = _surya_consensus_text(cluster[0][0])
+            reading_text = _surya_consensus_text(reading[0])
             if difflib.SequenceMatcher(
                 None, cluster_text, reading_text
             ).ratio() >= 0.96:
@@ -470,7 +530,9 @@ def ocr_surya(image_paths, subtitle_color=None) -> str:
     clusters.sort(key=lambda cluster: (len(cluster), max(r[1] for r in cluster)), reverse=True)
     required_votes = sampled_frame_count // 2 + 1
     if len(clusters[0]) < required_votes:
-        return ""
+        return _surya_hebrew_exclamation_consensus(readings, sampled_frame_count)
+    if consensus_selector is not None:
+        return consensus_selector(clusters[0])
     return max(clusters[0], key=lambda reading: reading[1])[0]
 
 
@@ -672,12 +734,22 @@ def _has_foreign_script(text: str) -> bool:
     return bool(_FOREIGN_SCRIPT_RE.search(text))
 
 
+_OLLAMA_USAGE_REPORTED = False
+
+
 def _ollama_chat(host: str, model: str, prompt: str, temperature: float = 0.0, timeout: float = 120.0) -> str:
     """Minimal client for a local Ollama server's /api/chat endpoint (no
     extra pip dependency - stdlib urllib is enough for one POST call)."""
     import json
     import urllib.request
 
+    global _OLLAMA_USAGE_REPORTED
+    if not _OLLAMA_USAGE_REPORTED:
+        marker = os.environ.get("ZIMBO_OLLAMA_USAGE_MARKER")
+        if marker:
+            with open(marker, "a", encoding="utf-8"):
+                pass
+        _OLLAMA_USAGE_REPORTED = True
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -1036,7 +1108,7 @@ def llm_correct_text(text, prev_text, next_text, model: str, host: str,
 def llm_correct_entries(entries, model: str, host: str, output_path: str,
                         glossary: str = "", language: str = "he",
                         review_callback=None, subtitle_color=None,
-                        output_format: str = "srt"):
+                        output_format: str = "srt", checkpoint_callback=None):
     """Post-process a full list of (start, end, text) subtitle entries with
     a local LLM correction pass, one call per entry using neighboring
     entries as context. Checkpoints the selected subtitle format after
@@ -1088,11 +1160,14 @@ def llm_correct_entries(entries, model: str, host: str, output_path: str,
             flush=True,
         )
         write_subtitles(output_path, corrected_entries + entries[idx:], output_format)
+        if checkpoint_callback:
+            checkpoint_callback()
     return corrected_entries
 
 
 def ocr(seg: "Segment", engine: str = "tesseract", openai_model: str = "gpt-4o",
-        subtitle_color=None, language: str = "he") -> str:
+        subtitle_color=None, language: str = "he", surya_recognition_batch_size: int | None = None,
+        surya_consensus_selector=None) -> str:
     if engine == "openai":
         frames = seg.consensus_frame_paths or [seg.mid_frame_path]
         return ocr_openai(
@@ -1101,17 +1176,19 @@ def ocr(seg: "Segment", engine: str = "tesseract", openai_model: str = "gpt-4o",
         )
     if engine == "surya":
         frames = seg.consensus_frame_paths or [seg.mid_frame_path]
-        return ocr_surya(frames, subtitle_color=subtitle_color)
+        return ocr_surya(frames, subtitle_color=subtitle_color,
+                         recognition_batch_size=surya_recognition_batch_size,
+                         consensus_selector=surya_consensus_selector)
     return ocr_tesseract(
         seg.mid_frame_path, subtitle_color=subtitle_color, language=language
     )
 
 
-OCR_REVIEW_MARKER = "[OCR UNCERTAIN - please review/retype this line]"
 
 
 def _ocr_tesseract_high_confidence(image_path: str, subtitle_color=None,
-                                   language: str = "he") -> str:
+                                   language: str = "he", min_confidence: float = 50,
+                                   require_all_words: bool = False) -> str:
     """Retry a difficult crop with bright-stroke isolation and word confidence."""
     import csv
     import io
@@ -1145,10 +1222,37 @@ def _ocr_tesseract_high_confidence(image_path: str, subtitle_color=None,
     lines = {}
     for row in csv.DictReader(io.StringIO(result.stdout), delimiter="\t"):
         word = row["text"].strip()
-        if word and float(row["conf"]) >= 50:
+        if word:
+            if float(row["conf"]) < min_confidence:
+                if require_all_words:
+                    return ""
+                continue
             line_key = (row["block_num"], row["par_num"], row["line_num"])
             lines.setdefault(line_key, []).append(word)
     return "\n".join(" ".join(words) for words in lines.values())
+
+
+def _ocr_tesseract_frame_consensus(image_paths, language, glossary_allowlist):
+    if len(image_paths) < 3:
+        return ""
+    votes = {}
+    for image_path in image_paths:
+        candidate = _ocr_tesseract_high_confidence(
+            image_path, language=language, min_confidence=70, require_all_words=True
+        )
+        if (
+            candidate
+            and _has_selected_language(candidate, language)
+            and not _has_foreign_script(candidate)
+            and not _looks_garbled(candidate, glossary_allowlist=glossary_allowlist, language=language)
+        ):
+            key = " ".join(candidate.split()).casefold()
+            votes.setdefault(key, []).append(candidate)
+    majority = len(image_paths) // 2 + 1
+    for readings in votes.values():
+        if len(readings) >= majority:
+            return readings[0]
+    return ""
 
 
 def _ocr_tesseract_fallback(image_path: str, subtitle_color=None,
@@ -1325,25 +1429,15 @@ def _interactive_ocr_review(seg: Segment, candidate_text: str,
 
 
 def ocr_with_review(seg: "Segment", engine: str = "tesseract", openai_model: str = "gpt-4o",
-                     glossary_allowlist: set = None, subtitle_color=None,
-                     language: str = "he", review_callback=None) -> str:
+                     glossary_allowlist: set | None = None, subtitle_color=None,
+                     language: str = "he", review_callback=None,
+                     surya_recognition_batch_size: int | None = None) -> str:
     """Retry untrusted OCR with Tesseract and mark unresolved segments.
 
     Empty results are treated as uncertain rather than silently dropping a
     detected subtitle segment from the output subtitle file.
     """
     language_name = "Hebrew" if language == "he" else "English"
-    text = ocr(
-        seg, engine=engine, openai_model=openai_model,
-        subtitle_color=subtitle_color, language=language,
-    )
-    if engine == "surya" and language == "he":
-        image_paths = seg.consensus_frame_paths or [seg.mid_frame_path]
-        text = _apply_verified_hebrew_confusions(
-            text, image_paths, subtitle_color=subtitle_color,
-            glossary_allowlist=glossary_allowlist,
-        )
-
     def is_usable(candidate: str) -> bool:
         return bool(
             candidate
@@ -1355,6 +1449,35 @@ def ocr_with_review(seg: "Segment", engine: str = "tesseract", openai_model: str
                 language=language,
             )
         )
+
+    corrected_candidates = {}
+
+    def correct_candidate(candidate):
+        if candidate not in corrected_candidates:
+            corrected_candidates[candidate] = (
+                _apply_verified_hebrew_confusions(
+                    candidate, seg.consensus_frame_paths or [seg.mid_frame_path],
+                    subtitle_color=subtitle_color, glossary_allowlist=glossary_allowlist,
+                )
+                if language == "he" else candidate
+            )
+        return corrected_candidates[candidate]
+
+    def select_consensus(readings):
+        ranked = sorted(readings, key=lambda reading: reading[1], reverse=True)
+        for candidate, _confidence in ranked:
+            if is_usable(correct_candidate(candidate)):
+                return candidate
+        return ranked[0][0]
+
+    text = ocr(
+        seg, engine=engine, openai_model=openai_model,
+        subtitle_color=subtitle_color, language=language,
+        surya_recognition_batch_size=surya_recognition_batch_size,
+        surya_consensus_selector=select_consensus if engine == "surya" else None,
+    )
+    if engine == "surya" and language == "he":
+        text = correct_candidate(text)
 
     if is_usable(text):
         return text
@@ -1386,8 +1509,7 @@ def ocr_with_review(seg: "Segment", engine: str = "tesseract", openai_model: str
     else:
         reason = "looks garbled"
     print(
-        f"\n  [warn] OCR {reason}; replacing the result with an "
-        "uncertainty marker.",
+        f"\n  [warn] OCR {reason}; recovery or review is needed.",
         flush=True,
     )
     return _review_ocr_text(
@@ -1395,21 +1517,35 @@ def ocr_with_review(seg: "Segment", engine: str = "tesseract", openai_model: str
     )
 
 
+class OCRMemoryError(RuntimeError):
+    pass
+
+
 def _ocr_segment_with_retry(seg: Segment, idx: int, total: int, engine: str,
-                            openai_model: str, glossary_allowlist: set,
+                            openai_model: str, glossary_allowlist: set | None,
                             subtitle_color, language: str,
-                            review_callback=None) -> tuple[str, bool]:
+                            review_callback=None, surya_recognition_batch_size: int | None = None,
+                            uncertainty_callback=None) -> tuple[str, bool]:
     for attempt in range(2):
         try:
             text = ocr_with_review(
                 seg, engine=engine, openai_model=openai_model,
                 glossary_allowlist=glossary_allowlist,
                 subtitle_color=subtitle_color, language=language,
-                review_callback=review_callback,
+                review_callback=uncertainty_callback or review_callback,
+                surya_recognition_batch_size=surya_recognition_batch_size,
             )
             return text if text.strip() else OCR_REVIEW_MARKER, False
         except Exception as e:
             gc.collect()
+            if isinstance(e, MemoryError) or (
+                isinstance(e, RuntimeError)
+                and ("out of memory" in str(e).lower() or "not enough memory" in str(e).lower())
+            ):
+                raise OCRMemoryError(
+                    f"OCR ran out of memory at segment {idx}/{total}. "
+                    "The previous subtitle checkpoint is preserved; free memory and resume."
+                ) from e
             if attempt == 0:
                 print(
                     f"\n  [warn] segment {idx}/{total} failed ({e!r}); "
@@ -1425,6 +1561,63 @@ def _ocr_segment_with_retry(seg: Segment, idx: int, total: int, engine: str,
     return _review_ocr_text(
         seg, "", review_callback, subtitle_color=subtitle_color
     ), True
+
+
+def _edge_crop_review_callback(video, start, end, crop, consensus_frames, engine,
+                               openai_model, glossary_allowlist, language, review_callback,
+                               surya_recognition_batch_size=None):
+    if engine != "surya":
+        return review_callback
+
+    def review(seg, candidate_text, subtitle_color):
+        expanded_crop = None
+        try:
+            paths = seg.consensus_frame_paths or [seg.mid_frame_path]
+            edge_clipped = False
+            for path in paths:
+                with Image.open(path) as image:
+                    mask = binarize(image, subtitle_color=subtitle_color)
+                if np.count_nonzero(mask[-5:]) >= 8:
+                    edge_clipped = True
+                    break
+            if edge_clipped and crop is not None:
+                x, y, width, height = crop
+                _video_width, video_height = get_video_resolution(video)
+                padding = max(16, min(64, round(height * 0.3)))
+                expanded_height = min(video_height - y, height + padding)
+                if expanded_height > height:
+                    expanded_crop = (x, y, width, expanded_height)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"  [warn] Could not retry with a taller crop: {exc}", flush=True)
+
+        if expanded_crop:
+            from reocr_flagged import extract_consensus_frames
+
+            print("  [info] Retrying uncertain OCR with a taller subtitle crop.", flush=True)
+            with tempfile.TemporaryDirectory(prefix="zimbo-crop-retry-") as temp_dir:
+                try:
+                    frames = extract_consensus_frames(
+                        video, start, end, expanded_crop,
+                        temp_dir, 0, max(3, consensus_frames),
+                    )
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    print(f"  [warn] Could not extract frames for the crop retry: {exc}", flush=True)
+                    frames = []
+                if len(frames) >= 3:
+                    retry_segment = Segment(0, len(frames) - 1, frames[len(frames) // 2], frames)
+                    result = ocr_with_review(
+                        retry_segment, engine=engine, openai_model=openai_model,
+                        glossary_allowlist=glossary_allowlist, subtitle_color=subtitle_color,
+                        language=language, surya_recognition_batch_size=surya_recognition_batch_size,
+                    )
+                    if result and not result.startswith(OCR_REVIEW_MARKER):
+                        print("  [info] Recovered the caption with the taller crop.", flush=True)
+                        return result
+                else:
+                    print("  [warn] Crop retry could not extract three frames.", flush=True)
+        return _review_ocr_text(seg, candidate_text, review_callback, subtitle_color=subtitle_color)
+
+    return review
 
 
 def frame_to_time(frame_idx, fps, start_offset):
@@ -1449,7 +1642,21 @@ def _atomic_subtitle_writer(path, encoding, newline=None):
     try:
         with os.fdopen(fd, "w", encoding=encoding, newline=newline) as stream:
             yield stream
-        os.replace(temp_path, path)
+        for attempt in range(6):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                if attempt == 5:
+                    raise PermissionError(
+                        f"Could not update {path}; the subtitle may be open in another "
+                        "application or access is denied. Close it and resume processing."
+                    ) from exc
+                if attempt == 0:
+                    print(f"Subtitle file is temporarily unavailable; retrying: {path}", flush=True)
+                time.sleep(1)
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
@@ -1472,24 +1679,7 @@ def _fmt_ass_ts(seconds):
 
 def write_ass(path, entries):
     with _atomic_subtitle_writer(path, "utf-8-sig", newline="\r\n") as f:
-        f.write(
-            "[Script Info]\n"
-            "Title: OCR subtitles\n"
-            "ScriptType: v4.00+\n"
-            "WrapStyle: 2\n"
-            "ScaledBorderAndShadow: yes\n"
-            "YCbCr Matrix: TV.709\n\n"
-            "[V4+ Styles]\n"
-            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
-            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
-            "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
-            "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-            "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,"
-            "&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,30,1\n\n"
-            "[Events]\n"
-            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
-            "MarginV, Effect, Text\n"
-        )
+        f.write(ASS_HEADER)
         for entry in entries:
             t_start, t_end, text = entry[0], entry[1], entry[2]
             ass_text = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
@@ -1543,6 +1733,18 @@ def write_subtitles(path, entries, output_format="srt"):
         write_srt(path, entries)
     else:
         raise ValueError(f"Unsupported subtitle format: {output_format}")
+
+
+def emit_range_checkpoint(path):
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, checkpoint = tempfile.mkstemp(prefix="checkpoint-", suffix=os.path.splitext(path)[1], dir=directory)
+    os.close(fd)
+    try:
+        shutil.copyfile(path, checkpoint)
+    except OSError:
+        os.unlink(checkpoint)
+        raise
+    print(f"ZIMBO_RANGE_CHECKPOINT {os.path.basename(checkpoint)}", flush=True)
 
 
 def read_srt(path):
@@ -1606,6 +1808,130 @@ def _resume_segment_index(entries, segments, fps, start_offset):
     return matches[0] + 1
 
 
+class SelectedCueUncertain(RuntimeError):
+    pass
+
+
+def reprocess_single_cue(args, crop, subtitle_color, glossary, glossary_allowlist, review_callback):
+    from reocr_flagged import extract_consensus_frames
+
+    path = args.output_srt
+    with open(path, "rb") as stream:
+        original_hash = hashlib.sha256(stream.read()).hexdigest()
+    if original_hash != args.expected_sha256:
+        raise ValueError("Generated subtitle changed since the cue was selected; reload and try again.")
+    document = read_document(path)
+    if not 1 <= args.cue_index <= len(document["entries"]):
+        raise ValueError("Selected caption no longer exists.")
+    index = args.cue_index - 1
+    cue = document["entries"][index]
+    start = timestamp_to_seconds(cue["start"])
+    end = timestamp_to_seconds(cue["end"])
+    if abs(start - args.cue_start) > 0.001 or abs(end - args.cue_end) > 0.001:
+        raise ValueError("Selected caption timing changed; reload and try again.")
+    with tempfile.TemporaryDirectory(prefix="zimbo-cue-") as temp_dir:
+        frames = extract_consensus_frames(
+            args.video, start, end, crop, temp_dir, args.cue_index,
+            args.consensus_frames if args.engine != "tesseract" else 1,
+        )
+        if not frames:
+            raise SelectedCueUncertain("Could not extract any frames for the selected caption.")
+        segment = Segment(0, len(frames) - 1, frames[len(frames) // 2], frames)
+        print(f"Processing caption {args.cue_index}: {cue['start']} --> {cue['end']}", flush=True)
+        cue_review = _edge_crop_review_callback(
+            args.video, start, end, crop, args.consensus_frames, args.engine,
+            args.openai_model, glossary_allowlist, args.language, review_callback,
+            surya_recognition_batch_size=1,
+        )
+        text, failed = _ocr_segment_with_retry(
+            segment, 1, 1, args.engine, args.openai_model, glossary_allowlist,
+            subtitle_color, args.language, review_callback=review_callback,
+            surya_recognition_batch_size=1, uncertainty_callback=cue_review,
+        )
+        if not failed and args.engine == "surya" and text.startswith(OCR_REVIEW_MARKER):
+            try:
+                retry = _ocr_tesseract_frame_consensus(frames, args.language, glossary_allowlist)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"  [warn] Tesseract frame-consensus retry failed: {exc}", flush=True)
+                retry = ""
+            if retry:
+                print("  [info] recovered the selected caption with Tesseract frame consensus.", flush=True)
+                text = retry
+        if args.llm_correct and not text.startswith(OCR_REVIEW_MARKER):
+            previous = document["entries"][index - 1]["text"] if index else None
+            following = document["entries"][index + 1]["text"] if index + 1 < len(document["entries"]) else None
+            previous = None if previous and previous.startswith(OCR_REVIEW_MARKER) else previous
+            following = None if following and following.startswith(OCR_REVIEW_MARKER) else following
+            text = llm_correct_text(text, previous, following, args.llm_model, args.llm_host,
+                                    glossary=glossary, language=args.language)
+        if args.reocr_flagged and text.startswith(OCR_REVIEW_MARKER):
+            candidate = ocr_openai(frames, model=args.openai_model, subtitle_color=subtitle_color,
+                                   language=args.language)
+            if candidate and _has_selected_language(candidate, args.language) and not _looks_garbled(candidate, language=args.language):
+                text = candidate
+                failed = False
+        if failed or not text.strip() or text.startswith(OCR_REVIEW_MARKER):
+            raise SelectedCueUncertain("The selected caption is still uncertain; the generated file was not changed.")
+        entries = [dict(entry, _source_index=i) for i, entry in enumerate(document["entries"])]
+        entries[index]["text"] = text
+        saved = write_staged_document(document, path, entries, expected_sha256=original_hash)
+        if args.metadata_dir:
+            try:
+                write_caption_crop_mapping(
+                    args.metadata_dir, path, args.video,
+                    [(start, end, text, segment.mid_frame_path, args.cue_index)],
+                )
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"Generated subtitle was updated, but crop metadata failed: {exc}") from exc
+        print(f"Updated generated caption {args.cue_index}. My Subtitle was not changed.", flush=True)
+        return saved["_written_sha256"]
+
+
+def reprocess_selected_cues(args, selection, crop, subtitle_color, glossary, glossary_allowlist, review_callback):
+    target = args.output_srt
+    with open(target, "rb") as stream:
+        original_hash = hashlib.sha256(stream.read()).hexdigest()
+    if original_hash != args.expected_sha256:
+        raise ValueError("Generated subtitle changed since the captions were selected; reload and try again.")
+    document = read_document(target)
+    seen = set()
+    for cue in selection:
+        index, start, end = cue
+        if index in seen or not 1 <= index <= len(document["entries"]):
+            raise ValueError("Selected caption indices are invalid or duplicated.")
+        entry = document["entries"][index - 1]
+        if abs(timestamp_to_seconds(entry["start"]) - start) > 0.001 or abs(timestamp_to_seconds(entry["end"]) - end) > 0.001:
+            raise ValueError(f"Selected caption {index} timing changed; reload and try again.")
+        seen.add(index)
+    failed = []
+    updated = 0
+    for position, (index, start, end) in enumerate(selection):
+        args.cue_index, args.cue_start, args.cue_end = index, start, end
+        try:
+            args.expected_sha256 = reprocess_single_cue(
+                args, crop, subtitle_color, glossary, glossary_allowlist, review_callback,
+            )
+            updated += 1
+        except (SelectedCueUncertain, SubtitleInlineFormattingError) as exc:
+            failed.append(index)
+            print(f"Caption {index} was not changed: {exc}", flush=True)
+        except OCRMemoryError:
+            with open(target, "rb") as stream:
+                if hashlib.sha256(stream.read()).hexdigest() != args.expected_sha256:
+                    raise ValueError("Generated subtitle changed during OCR; reload before retrying.")
+            failed.extend(cue[0] for cue in selection[position:])
+            print(
+                f"Caption {index} ran out of memory. Stopping; free memory before retrying "
+                "the unchanged captions.",
+                flush=True,
+            )
+            break
+    print(f"Updated {updated} selected caption(s); {len(failed)} could not be processed. My Subtitle was not changed.", flush=True)
+    if failed:
+        print("Unchanged captions: " + ", ".join(map(str, failed)), flush=True)
+        raise SystemExit(1)
+
+
 def save_training_manifest(training_data_dir, video_basename, entries):
     """Persist a durable copy of this run's representative OCR frames plus
     a manifest.jsonl under <training_data_dir>/<video_basename>/, pairing
@@ -1666,6 +1992,12 @@ def main():
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--duration", type=float, default=120.0)
     ap.add_argument("--fps", type=float, default=5.0)
+    ap.add_argument("--cue-index", type=int, default=None)
+    ap.add_argument("--cue-start", type=float, default=None)
+    ap.add_argument("--cue-end", type=float, default=None)
+    ap.add_argument("--cue-selection", default=None)
+    ap.add_argument("--expected-sha256", default=None)
+    ap.add_argument("--reocr-flagged", action="store_true")
     ap.add_argument(
         "--crop", default=None,
         help="Subtitle crop box as 'x,y,w,h' in source-video pixel "
@@ -1767,6 +2099,11 @@ def main():
         help="If set, save each kept subtitle cue's representative cropped "
              "OCR frame and a cue mapping under this project metadata folder.",
     )
+    ap.add_argument(
+        "--result-manifest", default=None,
+        help="Write the final cue timings and OCR frame paths to a JSON file.",
+    )
+    ap.add_argument("--notify-checkpoints", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.output_format is None:
         extension = os.path.splitext(args.output_srt)[1].lower().lstrip(".")
@@ -1810,6 +2147,42 @@ def main():
     else:
         crop = CROP
 
+    if args.cue_index is not None or args.cue_selection is not None:
+        stem = os.path.splitext(os.path.basename(args.output_srt))[0].casefold()
+        if stem.endswith(("_my", "_fixed")):
+            ap.error("Selected-caption processing cannot write a personal subtitle.")
+        if args.cue_selection is not None:
+            if args.cue_index is not None or not args.expected_sha256:
+                ap.error("Selected captions require a file hash and cannot be combined with --cue-index.")
+            try:
+                import math
+                values = json.loads(args.cue_selection)
+                if not isinstance(values, list) or not values:
+                    raise ValueError("Select at least one caption.")
+                selection = []
+                for value in values:
+                    if not isinstance(value, list) or len(value) != 3 or type(value[0]) is not int:
+                        raise ValueError("Each selected caption needs an index, start and end.")
+                    index = value[0]
+                    start, end = float(value[1]), float(value[2])
+                    if index < 1 or not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+                        raise ValueError("Selected captions must have valid indices and timings.")
+                    selection.append((index, start, end))
+            except (TypeError, ValueError) as exc:
+                ap.error(f"Invalid selected captions: {exc}")
+            if args.reocr_flagged and not os.environ.get("OPENAI_API_KEY"):
+                ap.error("OPENAI_API_KEY is required for the selected GPT-4o re-OCR option.")
+            reprocess_selected_cues(args, selection, crop, subtitle_color, glossary, glossary_allowlist, review_callback)
+            return
+        if args.cue_start is None or args.cue_end is None or not args.expected_sha256:
+            ap.error("Selected-caption processing requires the original timing and file hash.")
+        if args.cue_start < 0 or args.cue_end <= args.cue_start:
+            ap.error("Selected caption has invalid timing.")
+        if args.reocr_flagged and not os.environ.get("OPENAI_API_KEY"):
+            ap.error("OPENAI_API_KEY is required for the selected GPT-4o re-OCR option.")
+        reprocess_single_cue(args, crop, subtitle_color, glossary, glossary_allowlist, review_callback)
+        return
+
     # Keep extracted frames separate per video so a multi-video batch that
     # shares one output folder never overwrites another video's frames.
     video_basename = os.path.splitext(os.path.basename(args.video))[0]
@@ -1847,14 +2220,18 @@ def main():
     for idx, seg in enumerate(
         segments[resume_index:], start=resume_index + 1
     ):
+        t_start = frame_to_time(seg.start_frame, args.fps, args.start)
+        t_end = frame_to_time(seg.end_frame + 1, args.fps, args.start)
+        segment_review = _edge_crop_review_callback(
+            args.video, t_start, t_end, crop, args.consensus_frames, args.engine,
+            args.openai_model, glossary_allowlist, args.language, review_callback,
+        )
         text, segment_failed = _ocr_segment_with_retry(
             seg, idx, total, args.engine, args.openai_model,
             glossary_allowlist, subtitle_color, args.language,
-            review_callback=review_callback,
+            review_callback=review_callback, uncertainty_callback=segment_review,
         )
         failed += int(segment_failed)
-        t_start = frame_to_time(seg.start_frame, args.fps, args.start)
-        t_end = frame_to_time(seg.end_frame + 1, args.fps, args.start)
         review_frames = seg.consensus_frame_paths or [seg.mid_frame_path]
         print(
             f"\n[review {idx}/{total}] {fmt_ts(t_start)} --> {fmt_ts(t_end)}\n"
@@ -1873,6 +2250,11 @@ def main():
         avg = elapsed / processed_this_run
         remaining = avg * (total - idx)
         pct = idx / total * 100
+        # Checkpoint after every segment so a crash/interruption never loses
+        # already-completed work in the selected subtitle format.
+        write_subtitles(args.output_srt, entries, args.output_format)
+        if args.notify_checkpoints:
+            emit_range_checkpoint(args.output_srt)
         print(
             f"[{idx}/{total}] {pct:5.1f}% | elapsed {_fmt_duration(elapsed)} "
             f"| avg {avg:.1f}s/seg | ETA {_fmt_duration(remaining)} "
@@ -1880,10 +2262,6 @@ def main():
             + (f" | failed {failed}" if failed else ""),
             flush=True,
         )
-
-        # Checkpoint after every segment so a crash/interruption never loses
-        # already-completed work in the selected subtitle format.
-        write_subtitles(args.output_srt, entries, args.output_format)
 
     print(f"Done OCR-ing all {total} segments in {_fmt_duration(time.time() - t0)}.")
     if failed:
@@ -1895,6 +2273,8 @@ def main():
     print(f"After merging near-duplicates: {len(entries)} entries.")
 
     write_subtitles(args.output_srt, entries, args.output_format)
+    if args.notify_checkpoints:
+        emit_range_checkpoint(args.output_srt)
     print(f"Wrote {len(entries)} subtitle entries to {args.output_srt}")
 
     if args.llm_correct:
@@ -1904,6 +2284,7 @@ def main():
             glossary=glossary, language=args.language,
             review_callback=review_callback, subtitle_color=subtitle_color,
             output_format=args.output_format,
+            checkpoint_callback=(lambda: emit_range_checkpoint(args.output_srt)) if args.notify_checkpoints else None,
         )
         write_subtitles(args.output_srt, entries, args.output_format)
         print(f"LLM correction pass done. Wrote {len(entries)} subtitle entries to {args.output_srt}")
@@ -1919,6 +2300,14 @@ def main():
             entries,
         )
         print(f"Saved subtitle-to-crop mapping to {mapping_path}")
+    if args.result_manifest:
+        with open(args.result_manifest, "w", encoding="utf-8") as manifest:
+            json.dump(
+                [{"index": index, "start": entry[0], "end": entry[1], "frame": entry[3]}
+                 for index, entry in enumerate(entries, start=1) if len(entry) > 3 and entry[3]],
+                manifest,
+                ensure_ascii=False,
+            )
 
 if __name__ == "__main__":
     main()

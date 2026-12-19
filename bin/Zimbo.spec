@@ -15,8 +15,10 @@ runtime_files = [
     "finetune_surya_local.py",
     "caption_metadata.py",
     "subtitle_editor_io.py",
+    "zimbo_version.py",
     "Zimbo_NoText.ico",
     "Zimbo_Transparent.ico",
+    "Zimbo_About.png",
 ]
 datas = [(str(root / name), ".") for name in runtime_files]
 
@@ -46,6 +48,7 @@ exe = EXE(
     strip=False,
     upx=True,
     console=False,
+    version=str(root / "windows_version_info.txt"),
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

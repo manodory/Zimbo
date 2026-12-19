@@ -2,13 +2,19 @@
 
 import argparse
 import ctypes
+import hashlib
+import json
 import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+from caption_metadata import write_caption_crop_mapping
+from subtitle_editor_io import read_document, timestamp_to_seconds, write_staged_document
 
 
 ROOT = Path(__file__).resolve().parent
@@ -76,16 +82,81 @@ def pipe_names(value: str) -> list[str]:
     return [name for name in value.split("|") if name]
 
 
-def run_logged(command: list[str], log_file: Path, append: bool = False) -> int:
+def run_logged(command: list[str], log_file: Path, append: bool = False, checkpoint_callback=None) -> int:
     with log_file.open("a" if append else "w", encoding="utf-8") as log:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding="utf-8", errors="replace", bufsize=1) as process:
             assert process.stdout is not None
             for line in process.stdout:
+                if checkpoint_callback is not None and line.startswith("ZIMBO_RANGE_CHECKPOINT "):
+                    try:
+                        checkpoint_callback(line.strip().split(" ", 1)[1])
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        message = f"Extraction failed while saving a checkpoint: {exc}\n"
+                        print(message, end="", flush=True)
+                        log.write(message)
+                        log.flush()
+                        process.terminate()
+                        process.wait()
+                        return 1
+                    continue
                 print(line, end="", flush=True)
                 log.write(line)
                 log.flush()
             return process.wait()
+
+
+def subtitle_snapshot(path: Path, expected_hash: str):
+    if not path.is_file():
+        if expected_hash != "missing":
+            raise ValueError("Generated subtitle was removed; refresh and try again.")
+        return None, None
+    with path.open("rb") as stream:
+        digest = hashlib.sha256(stream.read()).hexdigest()
+    if digest != expected_hash:
+        raise ValueError("Generated subtitle changed; refresh and try again.")
+    document = read_document(path)
+    with path.open("rb") as stream:
+        if hashlib.sha256(stream.read()).hexdigest() != digest:
+            raise ValueError("Generated subtitle changed while loading; try again.")
+    return document, digest
+
+
+def reprocess_boundary(document, position: float) -> float:
+    if document is None:
+        return position
+    containing = [
+        timestamp_to_seconds(entry["start"])
+        for entry in document["entries"]
+        if timestamp_to_seconds(entry["start"]) < position < timestamp_to_seconds(entry["end"])
+    ]
+    return min(containing, default=position)
+
+
+def commit_reprocessed_range(target: Path, document, expected_hash, staged: Path, boundary: float, partial=False):
+    new_document = read_document(staged)
+    if not new_document["entries"]:
+        raise ValueError("No captions were detected; the generated subtitle was not changed.")
+    if document is None:
+        entries = [dict(entry, _source_index=index) for index, entry in enumerate(new_document["entries"])]
+        saved = write_staged_document(new_document, target, entries, expected_sha256=expected_hash)
+        return 0, saved["_written_sha256"]
+    prefix = [
+        dict(entry, _source_index=index)
+        for index, entry in enumerate(document["entries"])
+        if timestamp_to_seconds(entry["end"]) <= boundary
+    ]
+    new_entries = [dict(entry, _source_index=None) for entry in new_document["entries"]]
+    suffix = []
+    if partial:
+        processed_until = max(timestamp_to_seconds(entry["end"]) for entry in new_entries)
+        suffix = [
+            dict(entry, _source_index=index)
+            for index, entry in enumerate(document["entries"])
+            if timestamp_to_seconds(entry["end"]) > max(boundary, processed_until)
+        ]
+    saved = write_staged_document(document, target, prefix + new_entries + suffix, expected_sha256=expected_hash)
+    return len(prefix), saved["_written_sha256"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,6 +178,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-LlmModel", default="aya-expanse:8b")
     parser.add_argument("-LlmHost", default="http://localhost:11434")
     parser.add_argument("-PythonExe", default=sys.executable)
+    parser.add_argument("-StartAt", type=float)
+    parser.add_argument("-CueIndex", type=int)
+    parser.add_argument("-CueStart", type=float)
+    parser.add_argument("-CueEnd", type=float)
+    parser.add_argument("-CueSelection")
+    parser.add_argument("-TargetSubtitle", type=Path)
+    parser.add_argument("-ExpectedHash")
     args = parser.parse_args(argv)
     if not args.VideosFolder.is_dir():
         parser.error(f"Videos folder not found: {args.VideosFolder}")
@@ -126,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
         directory.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("MODEL_CACHE_DIR", str(ROOT / "models"))
     if args.ReocrFlagged and not os.environ.get("OPENAI_API_KEY"):
+        if args.StartAt is not None or args.CueIndex is not None or args.CueSelection is not None:
+            parser.error("OPENAI_API_KEY is required for the selected GPT-4o re-OCR option.")
         print("Warning: OPENAI_API_KEY is not set; skipping GPT-4o re-OCR.", flush=True)
         args.ReocrFlagged = False
     if names:
@@ -143,6 +223,21 @@ def main(argv: list[str] | None = None) -> int:
     if not videos:
         print("No video files to process.")
         return 0
+    targeted = args.StartAt is not None or args.CueIndex is not None or args.CueSelection is not None
+    if targeted:
+        if (len(videos) != 1 or sum(value is not None for value in (args.StartAt, args.CueIndex, args.CueSelection)) != 1
+                or args.TargetSubtitle is None or not args.ExpectedHash):
+            parser.error("Targeted processing requires one video, one mode, a subtitle path and its hash.")
+        if args.StartAt is not None and (not math.isfinite(args.StartAt) or args.StartAt < 0):
+            parser.error("Start position must be a non-negative finite number.")
+        if args.CueIndex is not None and (
+            args.CueIndex < 1 or args.CueStart is None or args.CueEnd is None
+            or not math.isfinite(args.CueStart) or not math.isfinite(args.CueEnd)
+            or args.CueStart < 0 or args.CueEnd <= args.CueStart
+        ):
+            parser.error("Selected caption needs a valid index and timing.")
+        if args.TrainingDataDir:
+            parser.error("Training-data collection is not supported during targeted reprocessing.")
     print(f"Found {len(videos)} video file(s) to consider.", flush=True)
     processed = skipped_existing = skipped_crop = failed = 0
     for index, video in enumerate(videos, 1):
@@ -152,7 +247,16 @@ def main(argv: list[str] | None = None) -> int:
         legacy = output_dir / f"{video.stem}.{args.OutputFormat}"
         has_output = bool(existing) or legacy.is_file()
         resuming = (args.Resume or video.name in resume_names) and has_output
-        if resuming:
+        if targeted:
+            subtitle = args.TargetSubtitle
+            allowed = re.fullmatch(
+                rf"{re.escape(video.stem)}(?:_v\d+)?\.{re.escape(args.OutputFormat)}",
+                subtitle.name, re.IGNORECASE,
+            )
+            if not allowed or subtitle.parent.resolve() != output_dir.resolve():
+                parser.error("The target must be this video's generated subtitle in the selected output folder.")
+            resuming = False
+        elif resuming:
             subtitle = existing[-1] if existing else legacy
         elif has_output and not args.Overwrite:
             print(f"Subtitle already exists at '{existing[-1] if existing else legacy}'. Skipping.", flush=True)
@@ -188,15 +292,30 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Failed to detect duration via ffprobe for '{video.name}'. Skipping.", flush=True)
             failed += 1
             continue
+        if targeted:
+            try:
+                document, original_hash = subtitle_snapshot(subtitle, args.ExpectedHash)
+                if (args.CueIndex is not None or args.CueSelection is not None) and document is None:
+                    raise ValueError("No generated subtitle exists for the selected caption.")
+                boundary = reprocess_boundary(document, args.StartAt) if args.StartAt is not None else None
+                if boundary is not None and boundary >= duration:
+                    raise ValueError("Player position is at or beyond the end of the video.")
+            except (OSError, ValueError) as exc:
+                print(f"Extraction failed: {exc}", flush=True)
+                failed += 1
+                continue
+        else:
+            boundary = None
         command = [args.PythonExe, "-u", str(ROOT / "extract_subs.py"), str(video), str(subtitle),
-                   "--start", "0", "--duration", str(duration), "--fps", str(args.Fps),
+                   "--start", str(boundary if boundary is not None else 0),
+                   "--duration", str(duration - boundary if boundary is not None else duration), "--fps", str(args.Fps),
                    "--crop", crop, "--engine", args.Engine, "--language", args.Language,
                    "--consensus-frames", str(args.ConsensusFrames), "--output-format", args.OutputFormat]
         if args.Engine == "openai":
             command += ["--openai-model", args.OpenAiModel]
         if color:
             command += ["--subtitle-color", color]
-        if args.LimitSegments > 0 and not resuming:
+        if args.LimitSegments > 0 and not resuming and not targeted:
             command += ["--limit-segments", str(args.LimitSegments)]
         if resuming:
             command.append("--resume")
@@ -208,17 +327,80 @@ def main(argv: list[str] | None = None) -> int:
                 command += ["--glossary", str(args.Glossary)]
         if args.TrainingDataDir:
             command += ["--training-data-dir", str(args.TrainingDataDir)]
-        if args.MetadataFolder:
+        if args.MetadataFolder and boundary is None:
             command += ["--metadata-dir", str(args.MetadataFolder)]
+        if args.CueIndex is not None:
+            command += [
+                "--cue-index", str(args.CueIndex), "--cue-start", str(args.CueStart),
+                "--cue-end", str(args.CueEnd), "--expected-sha256", args.ExpectedHash,
+            ]
+            if args.ReocrFlagged:
+                command.append("--reocr-flagged")
+        if args.CueSelection is not None:
+            command += ["--cue-selection", args.CueSelection, "--expected-sha256", args.ExpectedHash]
+            if args.ReocrFlagged:
+                command.append("--reocr-flagged")
         print(f"Duration: {duration}s | Engine: {args.Engine} | Language: {args.Language} | Crop: {crop}\nOutput: {subtitle}", flush=True)
-        code = run_logged(command, logs / f"{video.stem}.log")
+        if boundary is not None:
+            range_boundary: float = boundary
+            with tempfile.TemporaryDirectory(prefix="zimbo-range-") as temp_dir:
+                staged = Path(temp_dir) / f"processed.{args.OutputFormat}"
+                manifest = Path(temp_dir) / "crops.json"
+                command[4] = str(staged)
+                command += ["--result-manifest", str(manifest), "--notify-checkpoints"]
+                print(f"Reprocessing from {boundary:.2f}s; completed captions are saved as processing advances.", flush=True)
+                expected_hash = original_hash
+
+                def save_checkpoint(name):
+                    nonlocal expected_hash
+                    if Path(name).name != name or not name.startswith("checkpoint-") or not name.endswith(staged.suffix):
+                        raise ValueError("Invalid range checkpoint filename.")
+                    checkpoint = staged.parent / name
+                    try:
+                        if read_document(checkpoint)["entries"]:
+                            _, expected_hash = commit_reprocessed_range(
+                                subtitle, document, expected_hash, checkpoint, range_boundary, partial=True,
+                            )
+                            print("Saved completed range captions.", flush=True)
+                    finally:
+                        checkpoint.unlink(missing_ok=True)
+
+                code = run_logged(command, logs / f"{video.stem}.log", append=True, checkpoint_callback=save_checkpoint)
+                if not code and args.ReocrFlagged:
+                    reocr = [args.PythonExe, "-u", str(ROOT / "reocr_flagged.py"), str(video), str(staged),
+                             "--crop", crop, "--language", args.Language, "--openai-model", args.OpenAiModel,
+                             "--consensus-frames", str(args.ConsensusFrames), "--notify-checkpoints"]
+                    if color:
+                        reocr += ["--subtitle-color", color]
+                    code = run_logged(reocr, logs / f"{video.stem}.log", append=True, checkpoint_callback=save_checkpoint)
+                if not code:
+                    try:
+                        crop_records = json.loads(manifest.read_text(encoding="utf-8")) if args.MetadataFolder else []
+                        prefix_count, expected_hash = commit_reprocessed_range(
+                            subtitle, document, expected_hash, staged, boundary,
+                        )
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        print(f"Extraction failed: {exc}", flush=True)
+                        code = 1
+                    if not code and args.MetadataFolder:
+                        try:
+                            mapping_entries = [
+                                (cue["start"], cue["end"], "", cue["frame"], prefix_count + cue["index"])
+                                for cue in crop_records
+                            ]
+                            write_caption_crop_mapping(args.MetadataFolder, subtitle, video, mapping_entries)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            print(f"Generated subtitle was updated, but crop metadata failed: {exc}", flush=True)
+                            code = 1
+        else:
+            code = run_logged(command, logs / f"{video.stem}.log", append=resuming or targeted)
         if code:
             print(f"Extraction failed (exit code {code}).", flush=True)
             failed += 1
             continue
         print("Extraction completed.", flush=True)
         processed += 1
-        if args.ReocrFlagged:
+        if args.ReocrFlagged and not targeted:
             print("\nRe-OCR-ing [OCR UNCERTAIN] lines with GPT-4o ...", flush=True)
             command = [args.PythonExe, "-u", str(ROOT / "reocr_flagged.py"), str(video), str(subtitle),
                        "--crop", crop, "--language", args.Language, "--openai-model", args.OpenAiModel,

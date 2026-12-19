@@ -59,6 +59,20 @@ class SecureKeyTests(unittest.TestCase):
             self.assertTrue(json.loads((previous / "config.json").read_text())["DarkMode"])
             self.assertFalse(json.loads(destination.read_text())["DarkMode"])
 
+    def test_identical_legacy_copy_does_not_block_existing_settings(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_root = Path(temp_dir) / ".user-data"
+            previous = data_root / "SubsOCRExtract_Batch"
+            previous.mkdir(parents=True)
+            content = b'{"DarkMode": true}'
+            legacy = previous / "config.json"
+            legacy.write_bytes(content)
+            destination = data_root / "config.json"
+            destination.write_bytes(content)
+            migrate_settings_folder(destination)
+            self.assertEqual(destination.read_bytes(), content)
+            self.assertEqual(legacy.read_bytes(), content)
+
     def test_dpapi_registry_round_trip_and_clear(self):
         registry_path = rf"Software\Zimbo-Test-{uuid.uuid4().hex}"
         with patch.object(secure_key, "_REGISTRY_PATH", registry_path):

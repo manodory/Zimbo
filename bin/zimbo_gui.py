@@ -15,7 +15,11 @@ import urllib.request
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QByteArray,
     QEvent,
+    QFile,
+    QItemSelection,
+    QItemSelectionModel,
     QProcess,
     QProcessEnvironment,
     QSize,
@@ -24,15 +28,18 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QCloseEvent, QIcon, QPainter, QPalette, QPixmap, QTextCursor
+from PySide6.QtGui import QBrush, QColor, QCloseEvent, QFontDatabase, QIcon, QPainter, QPalette, QPen, QPixmap, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
+    QColorDialog,
     QDialog,
     QDialogButtonBox,
+    QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -52,12 +59,15 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizeGrip,
+    QSizePolicy,
     QSlider,
     QSpinBox,
-    QSplitter,
     QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
+    QTabBar,
     QToolButton,
     QTextEdit,
     QVBoxLayout,
@@ -67,16 +77,27 @@ from PySide6.QtWidgets import (
 from caption_metadata import (
     load_caption_crop,
     load_deleted_cues,
+    load_my_subtitle_format,
     save_deleted_cues,
+    save_my_subtitle_format,
     write_caption_crop_mapping,
 )
 from secure_key import load_openai_key, save_openai_key
 from subtitle_editor_io import (
+    OCR_REVIEW_MARKER,
     align_fixed_entries,
+    fix_rtl_unicode_controls,
+    read_ass_style,
     read_document,
+    srt_to_ass_document,
+    strip_rtl_unicode_controls,
+    timestamp_to_ass,
     timestamp_to_seconds,
+    update_ass_style,
+    validate_document,
     write_staged_document,
 )
+from zimbo_version import __commit__, __commit_date__, __github_url__, __version__
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".mpg", ".mpeg"}
@@ -130,6 +151,28 @@ PROJECT_DATA_PATH_SETTING_KEYS = frozenset(
 )
 
 
+def apply_application_palette(dark_mode: bool) -> None:
+    app = QApplication.instance()
+    if app is None:
+        return
+    palette = app.style().standardPalette()
+    if dark_mode:
+        palette.setColor(QPalette.ColorRole.Window, QColor("#202124"))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor("#d7dbe0"))
+        palette.setColor(QPalette.ColorRole.Base, QColor("#202328"))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#292d33"))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#343a42"))
+        palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#d7dbe0"))
+        palette.setColor(QPalette.ColorRole.Text, QColor("#d7dbe0"))
+        palette.setColor(QPalette.ColorRole.Button, QColor("#363b43"))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor("#d7dbe0"))
+        palette.setColor(QPalette.ColorRole.BrightText, QColor("#f2f4f7"))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor("#496b8c"))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#f2f4f7"))
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#939ba5"))
+    app.setPalette(palette)
+
+
 def resource_path(name: str) -> Path:
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     return root / name
@@ -176,7 +219,11 @@ def migrate_settings_folder(path: Path) -> None:
     ]
     if not candidates:
         return
-    if len(candidates) != 1 or path.exists():
+    if path.exists():
+        if path.is_file() and all(candidate.read_bytes() == path.read_bytes() for candidate in candidates):
+            return
+        raise ValueError("Cannot migrate application settings automatically; multiple settings folders exist.")
+    if len(candidates) != 1:
         raise ValueError("Cannot migrate application settings automatically; multiple settings folders exist.")
     candidates[0].rename(path)
     if not any(candidates[0].parent.iterdir()):
@@ -319,6 +366,31 @@ def project_folders(base: Path) -> dict[str, Path]:
         "training_data": base / "training_data",
         "logs": base / "logs",
     }
+
+
+def move_project_root_videos(root: Path, videos: Path) -> list[tuple[str, str]]:
+    if root.resolve() == videos.resolve():
+        return []
+    moved = []
+    for source in sorted(root.iterdir(), key=lambda path: path.name.casefold()):
+        if not source.is_file() or source.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        number = 0
+        while True:
+            name = source.name if number == 0 else f"{source.stem} ({number}){source.suffix}"
+            destination = videos / name
+            if destination.exists():
+                number += 1
+                continue
+            file = QFile(str(source))
+            if file.rename(str(destination)):
+                moved.append((source.name, name))
+                break
+            if destination.exists():
+                number += 1
+                continue
+            raise OSError(f"Could not move {source.name}: {file.errorString()}")
+    return moved
 
 
 def project_json_filename(project_name: str) -> str:
@@ -796,7 +868,24 @@ class TitleBar(QWidget):
         self.close_button.setFixedSize(46, 40)
         self.close_button.clicked.connect(window.close)
         layout.addWidget(self.close_button)
+        self.project_title = QLabel(self)
+        self.project_title.setObjectName("windowTitleLabel")
+        self.project_title.setAlignment(Qt.AlignCenter)
+        self.project_title.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.set_dark_mode(False)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "project_title"):
+            inset = max(self.title.geometry().right() + 12, self.width() - self.dark_toggle.x() + 8)
+            self.project_title.setGeometry(inset, 0, max(0, self.width() - 2 * inset), self.height())
+
+    def set_project_name(self, name: str) -> None:
+        self.project_title.setText(name)
+        self.project_title.setToolTip(name)
+        self.window.setWindowTitle(
+            f"Zimbo {__version__} | Inteligent Subtitle Workstation — {name}"
+        )
 
     def toggle_maximized(self) -> None:
         if self.window.isMaximized():
@@ -913,6 +1002,158 @@ class TitleBar(QWidget):
         super().mouseDoubleClickEvent(event)
 
 
+class ActionProgressBar(QProgressBar):
+    def __init__(self):
+        self._action = ""
+        super().__init__()
+
+    def set_action(self, action: str) -> None:
+        self._action = action
+        self.setToolTip(action)
+        self.update()
+
+    def text(self) -> str:
+        return self._action
+
+
+class WorkspaceDock(QDockWidget):
+    def __init__(self, title: str, widget: QWidget, parent: QMainWindow):
+        super().__init__(title, parent)
+        self.setObjectName("workspace" + re.sub(r"\W+", "", title))
+        self.setWidget(widget)
+        title_bar = QWidget(self)
+        layout = QHBoxLayout(title_bar)
+        layout.setContentsMargins(8, 1, 2, 1)
+        layout.setSpacing(2)
+        label = QLabel(title, title_bar)
+        label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout.addWidget(label, 1)
+        self.pin_button = QToolButton(title_bar)
+        self.pin_button.clicked.connect(lambda: self.setFloating(not self.isFloating()))
+        layout.addWidget(self.pin_button)
+        self.close_button = QToolButton(title_bar)
+        self.close_button.setText("\u00d7")
+        self.close_button.setToolTip(f"Hide {title}")
+        self.close_button.setAccessibleName(f"Hide {title}")
+        self.close_button.clicked.connect(self.close)
+        layout.addWidget(self.close_button)
+        for button in (self.pin_button, self.close_button):
+            button.setFixedSize(22, 22)
+            button.setStyleSheet("padding: 0px;")
+        self.setTitleBarWidget(title_bar)
+        self.topLevelChanged.connect(self._update_pin_button)
+        self._update_pin_button(False)
+
+    def _update_pin_button(self, floating: bool) -> None:
+        image = QPixmap(20, 20)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(self.palette().color(QPalette.ColorRole.WindowText), 1.6))
+        if floating:
+            painter.drawLine(7, 4, 13, 4)
+            painter.drawLine(8, 4, 8, 10)
+            painter.drawLine(12, 4, 12, 10)
+            painter.drawLine(6, 11, 14, 11)
+            painter.drawLine(10, 11, 10, 17)
+        else:
+            painter.drawRect(4, 7, 9, 9)
+            painter.drawLine(7, 4, 16, 4)
+            painter.drawLine(16, 4, 16, 13)
+            painter.drawLine(13, 13, 16, 13)
+        painter.end()
+        self.pin_button.setIcon(QIcon(image))
+        self.pin_button.setIconSize(QSize(16, 16))
+        self.pin_button.setToolTip("Pin into workspace" if floating else "Detach panel")
+        self.pin_button.setAccessibleName(self.pin_button.toolTip())
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "pin_button"):
+            self._update_pin_button(self.isFloating())
+
+
+class SubtitleStyleDialog(QDialog):
+    def __init__(self, style: dict, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("My Subtitle Style")
+        self.colors = {key: style[key] for key in ("primarycolour", "outlinecolour")}
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.font_name = QComboBox()
+        self.font_name.setEditable(True)
+        self.font_name.addItems(QFontDatabase.families())
+        self.font_name.setCurrentText(style["fontname"])
+        form.addRow("Font", self.font_name)
+        self.font_size = QDoubleSpinBox()
+        self.font_size.setRange(1, 1000)
+        self.font_size.setDecimals(2)
+        self.font_size.setValue(style["fontsize"])
+        form.addRow("Font size", self.font_size)
+        self.bold = QCheckBox("Bold")
+        self.bold.setChecked(style["bold"])
+        self.italic = QCheckBox("Italic")
+        self.italic.setChecked(style["italic"])
+        emphasis = QHBoxLayout()
+        emphasis.addWidget(self.bold)
+        emphasis.addWidget(self.italic)
+        form.addRow("Font style", emphasis)
+        self.color_buttons = {}
+        for key, label in (("primarycolour", "Text color"), ("outlinecolour", "Outline color")):
+            button = QPushButton()
+            button.clicked.connect(lambda _checked=False, color_key=key: self._choose_color(color_key))
+            self.color_buttons[key] = button
+            self._update_color_button(key)
+            form.addRow(label, button)
+        self.alignment = QComboBox()
+        for value, name in enumerate(
+            ("Bottom left", "Bottom center", "Bottom right", "Middle left", "Middle center",
+             "Middle right", "Top left", "Top center", "Top right"), start=1,
+        ):
+            self.alignment.addItem(name, value)
+        self.alignment.setCurrentIndex(style["alignment"] - 1)
+        form.addRow("Position", self.alignment)
+        self.margins = {}
+        for key, label in (("marginl", "Left margin"), ("marginr", "Right margin"), ("marginv", "Vertical margin")):
+            margin = QSpinBox()
+            margin.setRange(0, 9999)
+            margin.setValue(style[key])
+            self.margins[key] = margin
+            form.addRow(label, margin)
+        layout.addLayout(form)
+        note = QLabel("Applies to all ASS styles. Inline formatting may override these settings. "
+                      "Changes are staged until Save.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _update_color_button(self, key: str) -> None:
+        color = QColor(self.colors[key])
+        text = "#000000" if color.lightness() > 127 else "#ffffff"
+        self.color_buttons[key].setText(color.name().upper())
+        self.color_buttons[key].setStyleSheet(f"background-color: {color.name()}; color: {text};")
+
+    def _choose_color(self, key: str) -> None:
+        color = QColorDialog.getColor(QColor(self.colors[key]), self, "Choose subtitle color")
+        if color.isValid():
+            self.colors[key] = color.name().upper()
+            self._update_color_button(key)
+
+    def style_values(self) -> dict:
+        return {
+            "fontname": self.font_name.currentText(),
+            "fontsize": self.font_size.value(),
+            "bold": self.bold.isChecked(),
+            "italic": self.italic.isChecked(),
+            "alignment": self.alignment.currentData(),
+            **self.colors,
+            **{key: control.value() for key, control in self.margins.items()},
+        }
+
+
 class ClickableVideoWidget(QWidget):
     clicked = Signal()
 
@@ -922,6 +1163,8 @@ class ClickableVideoWidget(QWidget):
         self.video_sink.videoFrameChanged.connect(self._set_video_frame)
         self._frame = QVideoFrame()
         self.subtitle = ""
+        self.subtitle_style = None
+        self.script_resolution = (384, 288)
 
     def _set_video_frame(self, frame: QVideoFrame) -> None:
         self._frame = frame
@@ -932,6 +1175,11 @@ class ClickableVideoWidget(QWidget):
             self.subtitle = text
             self.update()
 
+    def set_subtitle_style(self, style: dict | None, resolution: tuple[int, int] = (384, 288)) -> None:
+        self.subtitle_style = style
+        self.script_resolution = resolution
+        self.update()
+
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#111111"))
@@ -941,19 +1189,32 @@ class ClickableVideoWidget(QWidget):
             self._frame.paint(painter, self.rect(), options)
         if self.subtitle:
             font = painter.font()
-            font.setPixelSize(18)
-            font.setBold(True)
+            style = self.subtitle_style
+            if style:
+                scale_x = self.width() / self.script_resolution[0]
+                scale_y = self.height() / self.script_resolution[1]
+                font.setFamily(style["fontname"])
+                font.setPixelSize(max(1, round(style["fontsize"] * scale_y)))
+                font.setBold(style["bold"])
+                font.setItalic(style["italic"])
+                alignment = style["alignment"] - 1
+                horizontal = (Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignRight)
+                vertical = (Qt.AlignmentFlag.AlignBottom, Qt.AlignmentFlag.AlignVCenter, Qt.AlignmentFlag.AlignTop)
+                flags = horizontal[alignment % 3] | vertical[alignment // 3] | Qt.TextFlag.TextWordWrap
+                rect = self.rect().adjusted(
+                    round(style["marginl"] * scale_x), round(style["marginv"] * scale_y),
+                    -round(style["marginr"] * scale_x), -round(style["marginv"] * scale_y),
+                )
+            else:
+                font.setPixelSize(18)
+                font.setBold(True)
+                flags = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom | Qt.TextFlag.TextWordWrap
+                rect = self.rect().adjusted(18, 0, -18, -14)
             painter.setFont(font)
-            flags = (
-                Qt.AlignmentFlag.AlignHCenter
-                | Qt.AlignmentFlag.AlignBottom
-                | Qt.TextFlag.TextWordWrap
-            )
-            rect = self.rect().adjusted(18, 0, -18, -14)
-            painter.setPen(QColor("#000000"))
+            painter.setPen(QColor(style["outlinecolour"] if style else "#000000"))
             for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
                 painter.drawText(rect.translated(dx, dy), flags, self.subtitle)
-            painter.setPen(QColor("#ffffff"))
+            painter.setPen(QColor(style["primarycolour"] if style else "#ffffff"))
             painter.drawText(rect, flags, self.subtitle)
 
     def mousePressEvent(self, event) -> None:
@@ -1032,7 +1293,7 @@ class WelcomeDialog(QDialog):
             else None
         )
 
-        self.setStyleSheet("""
+        self._light_stylesheet = """
             QDialog#welcomeDialog { background: #f3f3f3; border: 1px solid #0067d9; }
             QWidget#welcomeTitleBar { background: #006bdc; }
             QWidget#welcomeContent { background: #f3f3f3; }
@@ -1055,8 +1316,7 @@ class WelcomeDialog(QDialog):
                 border: 2px solid #006bdc; background: #d7eaff;
             }
             QPushButton#welcomeLast:disabled { color: #7a7a7a; background: #ededed; border-color: #c9c9c9; }
-        """)
-        self._light_stylesheet = self.styleSheet()
+        """
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -1117,7 +1377,6 @@ class WelcomeDialog(QDialog):
             button.setIconSize(QSize(26, 26))
         self.new_project_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon))
         self.open_project_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
-        self.new_project_button.setDefault(True)
         actions.addWidget(self.new_project_button, 1)
         actions.addWidget(self.open_project_button, 1)
         content_layout.addLayout(actions)
@@ -1130,6 +1389,9 @@ class WelcomeDialog(QDialog):
         content_layout.addLayout(bottom)
         layout.addWidget(content)
 
+        # Clear Qt's implicit default while retaining Enter activation for a focused button.
+        self.new_project_button.setDefault(True)
+        self.new_project_button.setDefault(False)
         self.new_project_button.clicked.connect(self.choose_new_project)
         self.open_project_button.clicked.connect(self.choose_existing_project)
         self.open_last_project_button.clicked.connect(self.choose_last_project)
@@ -1139,14 +1401,18 @@ class WelcomeDialog(QDialog):
         self.title_bar.dark_toggle.toggled.connect(self.set_dark_mode)
 
     def _apply_dark_mode(self, enabled: bool) -> None:
+        apply_application_palette(enabled)
         self.title_bar.dark_toggle.setText("\u263e" if enabled else "\u2600")
         if enabled:
-            self.setStyleSheet(self.styleSheet() + """
+            self.setStyleSheet(self._light_stylesheet + """
                 QDialog#welcomeDialog, QWidget#welcomeContent { background: #242629; color: #e1e4e8; }
                 QWidget#welcomeTitleBar { background: #202124; }
                 QLabel#welcomeWordmark, QLabel#welcomeHeading, QLabel#welcomeDescription { color: #e1e4e8; }
                 QPushButton#welcomeAction, QPushButton#welcomeLast, QPushButton#welcomeCancel {
                     color: #e1e4e8; background: #363a40; border-color: #646a73;
+                }
+                QPushButton#welcomeAction:default, QPushButton#welcomeAction:focus {
+                    background: #363a40;
                 }
                 QPushButton#welcomeAction:hover, QPushButton#welcomeLast:hover, QPushButton#welcomeCancel:hover {
                     background: #46505c;
@@ -1248,6 +1514,14 @@ class CaptionTextEdit(QPlainTextEdit):
         self.editingFinished.emit()
 
 
+class CaptionDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index) -> None:
+        if OCR_REVIEW_MARKER in str(index.data() or ""):
+            option = QStyleOptionViewItem(option)
+            option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#df5353"))
+        super().paint(painter, option, index)
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -1256,7 +1530,7 @@ class MainWindow(QMainWindow):
         start_new_project: bool = False,
     ):
         super().__init__()
-        self.setWindowTitle("Zimbo | Inteligent Subtitle Workstation")
+        self.setWindowTitle(f"Zimbo {__version__} | Inteligent Subtitle Workstation")
         self.setWindowIcon(load_icon("Zimbo_NoText.ico"))
         self.resize(1600, 960)
         self.setMinimumSize(1024, 640)
@@ -1314,10 +1588,11 @@ class MainWindow(QMainWindow):
         self.current_player_video: Path | None = None
         self.current_generated: Path | None = None
         self.current_fixed: Path | None = None
+        self.saved_fixed_path: Path | None = None
         self.deleted_cues: dict[int, dict] = {}
         self.fixed_document: dict | None = None
         self.fixed_dirty = False
-        self.fixed_playback_entries: list[tuple[float, float, str]] = []
+        self.fixed_playback_entries: list[tuple[float, float, str, int]] = []
         self.pending_playback_seek: int | None = None
         self.crop_process: QProcess | None = None
         self.crop_request: dict | None = None
@@ -1330,10 +1605,19 @@ class MainWindow(QMainWindow):
         self.updating_grids = False
         self.batch_process: QProcess | None = None
         self.aux_process: QProcess | None = None
+        self._ollama_network = QNetworkAccessManager(self)
+        self._ollama_run: tuple[str, str] | None = None
+        self._ollama_marker_dir: tempfile.TemporaryDirectory | None = None
+        self._ollama_reply: QNetworkReply | None = None
+        self._close_after_model_unload = False
         self.temp_mapping: Path | None = None
         self.crop_queue: list[Path] = []
         self.current_video_label = ""
         self.current_stage_label = ""
+        self.failed_batch_videos: list[str] = []
+        self.follow_batch_video = True
+        self._selecting_batch_video = False
+        self._progress_output = {False: "", True: ""}
         self._active_project: Path | None = None
         self._project_settings_load_failed = False
         self._build_ui()
@@ -1489,6 +1773,7 @@ class MainWindow(QMainWindow):
         values["ProjectFile"] = str(saved_path)
         self.settings.update(values)
         self.settings["ProjectFile"] = str(saved_path)
+        self.title_bar.set_project_name(values["ProjectName"])
         self._active_project = saved_path
         if source_path != saved_path and source_path.is_file():
             try:
@@ -1512,7 +1797,17 @@ class MainWindow(QMainWindow):
         main_layout.setSpacing(0)
         self.title_bar = TitleBar(self)
         main_layout.addWidget(self.title_bar)
-        self.main_menubar = QMenuBar(main_root)
+        menu_row = QWidget(main_root)
+        menu_layout = QGridLayout(menu_row)
+        menu_layout.setContentsMargins(0, 0, 0, 0)
+        menu_layout.setSpacing(0)
+        menu_layout.setColumnStretch(0, 1)
+        menu_layout.setColumnStretch(2, 1)
+        self.main_menubar = QMenuBar(menu_row)
+        self.main_menubar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        file_menu = self.main_menubar.addMenu("File")
+        self.import_subtitle_action = file_menu.addAction("Import My Subtitle…")
+        self.export_subtitle_action = file_menu.addAction("Export My Subtitle…")
         project_menu = self.main_menubar.addMenu("Project")
         self.new_project_action = project_menu.addAction("New Project")
         self.open_project_action = project_menu.addAction("Open Project…")
@@ -1521,13 +1816,21 @@ class MainWindow(QMainWindow):
         options_menu = self.main_menubar.addMenu("Options")
         self.ocr_options_action = options_menu.addAction("OCR Options…")
         self.training_options_action = options_menu.addAction("Training…")
-        main_layout.addWidget(self.main_menubar)
-
-        split = QSplitter(Qt.Horizontal)
+        self.main_menubar.addMenu("View")
+        self.window_menu = self.main_menubar.addMenu("Window")
+        help_menu = self.main_menubar.addMenu("Help")
+        self.about_action = help_menu.addAction("About Zimbo")
+        self.layout_tabs = QTabBar(menu_row)
+        for name in ("Edit", "OCR", "Transcribe", "Translate"):
+            self.layout_tabs.addTab(name)
+        self.layout_tabs.setCurrentIndex(1)
+        menu_layout.addWidget(self.main_menubar, 0, 0)
+        menu_layout.addWidget(self.layout_tabs, 0, 1)
+        main_layout.addWidget(menu_row)
 
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(640)
+        left_scroll.setMinimumWidth(340)
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(8, 8, 8, 8)
@@ -1599,10 +1902,11 @@ class MainWindow(QMainWindow):
         self.video_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.video_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.video_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.video_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.video_table.verticalHeader().setVisible(False)
-        self.video_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in (1, 2, 3):
-            self.video_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.video_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        for column, width in enumerate((300, 70, 90, 70)):
+            self.video_table.setColumnWidth(column, width)
         self.video_table.setMinimumHeight(190)
 
         video_actions = QHBoxLayout()
@@ -1769,29 +2073,46 @@ class MainWindow(QMainWindow):
 
         run_row = QHBoxLayout()
         self.run_button = QPushButton("Run")
+        self.run_from_position_button = QPushButton("Run from current position")
+        self.run_from_position_button.setToolTip(
+            "Reprocess from the playhead and save completed captions as processing advances."
+        )
         self.stop_button = QPushButton("Stop")
         self.stop_button.setEnabled(False)
-        self.clear_log_button = QPushButton("Clear log")
+        self.log_button = QPushButton("Log")
         run_row.addWidget(self.run_button)
+        run_row.addWidget(self.run_from_position_button)
         run_row.addWidget(self.stop_button)
+        run_row.addWidget(self.log_button)
+        self.ocr_status_label = QLabel("OCR idle")
+        self.ocr_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        run_row.addWidget(self.ocr_status_label, 1)
         run_row.addStretch(1)
-        run_row.addWidget(self.clear_log_button)
         left_layout.addLayout(run_row)
-        self.status_label = QLabel("Ready.")
-        self.stage_label = QLabel("")
-        self.progress = QProgressBar()
+        self.processing_crop_preview = CropPreview()
+        self.processing_crop_preview.setMaximumHeight(90)
+        self.processing_crop_preview.setMinimumHeight(70)
+        self.processing_crop_preview.set_placeholder("OCR crop preview")
+        left_layout.addWidget(self.processing_crop_preview)
+        self.progress = ActionProgressBar()
         self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.set_action("Ready.")
+        self.progress.setAlignment(Qt.AlignCenter)
+        left_layout.addWidget(self.progress)
+        left_layout.addStretch(1)
+
+        log_pane = QWidget()
+        log_layout = QVBoxLayout(log_pane)
+        log_layout.setContentsMargins(4, 4, 4, 4)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setMinimumHeight(140)
-        left_layout.addWidget(self.status_label)
-        left_layout.addWidget(self.stage_label)
-        left_layout.addWidget(self.progress)
-        left_layout.addWidget(self.log, 1)
+        log_layout.addWidget(self.log)
+        self.clear_log_button = QPushButton("Clear log")
+        log_layout.addWidget(self.clear_log_button, 0, Qt.AlignRight)
         left_scroll.setWidget(left)
-        split.addWidget(left_scroll)
 
-        editor_split = QSplitter(Qt.Horizontal)
         self.generated_grid, self.generated_path_label = self._make_editor_pane(
             "Generated subtitle — read-only", editable=False
         )
@@ -1801,15 +2122,17 @@ class MainWindow(QMainWindow):
         fixed_pane = QWidget()
         fixed_layout = QVBoxLayout(fixed_pane)
         fixed_layout.setContentsMargins(4, 4, 4, 4)
-        fixed_layout.addWidget(QLabel("My Subtitle"))
         self.fixed_path_label = QLabel("Select a video to view My Subtitle.")
         self.fixed_path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.fixed_path_label.setWordWrap(True)
         self.fixed_path_label.setFixedHeight(38)
         fixed_layout.addWidget(self.fixed_path_label)
         edit_buttons = QHBoxLayout()
-        self.save_fixed_button = QPushButton("Save _my")
+        self.save_fixed_button = QPushButton("Save")
         self.reload_fixed_button = QPushButton("Reload")
+        self.style_fixed_button = QPushButton("Style")
+        self.style_fixed_button.setEnabled(False)
+        self.style_fixed_button.setToolTip("Change the style of an ASS subtitle.")
         self.delete_fixed_button = QPushButton("Toggle selected")
         self.delete_fixed_button.setEnabled(False)
         self.delete_fixed_button.setToolTip(
@@ -1817,8 +2140,18 @@ class MainWindow(QMainWindow):
         )
         edit_buttons.addWidget(self.save_fixed_button)
         edit_buttons.addWidget(self.reload_fixed_button)
+        edit_buttons.addWidget(self.style_fixed_button)
         edit_buttons.addWidget(self.delete_fixed_button)
-        self.fixed_status_label = QLabel("Changes are staged until Save _my.")
+        self.rtl_button = QPushButton("RTL")
+        self.rtl_button.setToolTip("Fix RTL using Unicode controls in the selected captions.")
+        self.rtl_button.setEnabled(False)
+        edit_buttons.addWidget(self.rtl_button)
+        self.rtl_all_button = QPushButton("RTL ALL")
+        self.rtl_all_button.setToolTip("Fix RTL using Unicode controls in all included captions.")
+        self.rtl_all_button.setEnabled(False)
+        edit_buttons.addWidget(self.rtl_all_button)
+        self.fixed_status_label = QLabel("Changes are staged until Save.")
+        self.fixed_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         edit_buttons.addWidget(self.fixed_status_label, 1)
         fixed_layout.addLayout(edit_buttons)
         fixed_layout.addWidget(self.fixed_grid, 1)
@@ -1828,39 +2161,48 @@ class MainWindow(QMainWindow):
         self.fixed_caption_editor.setPlaceholderText(
             "Select one caption to edit it."
         )
-        self.fixed_caption_editor.setMinimumHeight(86)
-        self.fixed_caption_editor.setMaximumHeight(140)
+        self.fixed_caption_editor.setFixedHeight(140)
         self.fixed_caption_editor.setEnabled(False)
         fixed_layout.addWidget(self.fixed_caption_editor)
 
         generated_pane = QWidget()
         generated_layout = QVBoxLayout(generated_pane)
         generated_layout.setContentsMargins(4, 4, 4, 4)
-        generated_layout.addWidget(QLabel("Generated subtitle — read-only"))
         self.generated_path_label = QLabel("Select a video to view its subtitle.")
         self.generated_path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.generated_path_label.setWordWrap(True)
         self.generated_path_label.setFixedHeight(38)
         generated_layout.addWidget(self.generated_path_label)
         generated_actions = QHBoxLayout()
-        self.copy_generated_button = QPushButton("Copy >>")
+        self.process_caption_button = QPushButton("Process selected captions")
+        self.process_caption_button.setEnabled(False)
+        self.process_caption_button.setToolTip(
+            "Reprocess selected generated captions with the current OCR and AI settings."
+        )
+        generated_actions.addWidget(self.process_caption_button)
+        self.select_bad_captions_button = QPushButton("Select bad captions")
+        self.select_bad_captions_button.setEnabled(False)
+        self.select_bad_captions_button.setToolTip(
+            "Select generated captions marked OCR UNCERTAIN, excluding deleted or edited "
+            "My Subtitle rows. Replaces the current selection."
+        )
+        generated_actions.addWidget(self.select_bad_captions_button)
+        self.copy_generated_button = QPushButton("Populate ➤")
         self.copy_generated_button.setEnabled(False)
         self.copy_generated_button.setToolTip(
-            "Copy the selected generated cue into the corresponding My Subtitle row."
+            "Copy selected generated captions into the corresponding My Subtitle rows."
         )
-        generated_actions.addWidget(self.copy_generated_button)
         self.copy_status_label = QLabel("Select a cue to copy it to My Subtitle.")
+        self.copy_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         generated_actions.addWidget(self.copy_status_label, 1)
+        generated_actions.addWidget(self.copy_generated_button)
         generated_layout.addLayout(generated_actions)
         generated_layout.addWidget(self.generated_grid, 1)
-        generated_layout.addWidget(QLabel("OCR crop for selected caption"))
+        self.generated_crop_label = QLabel("OCR crop for selected caption")
+        generated_layout.addWidget(self.generated_crop_label)
         self.generated_crop_preview = CropPreview()
+        self.generated_crop_preview.setFixedHeight(140)
         generated_layout.addWidget(self.generated_crop_preview)
-        editor_split.addWidget(generated_pane)
-        editor_split.addWidget(fixed_pane)
-        editor_split.setStretchFactor(0, 1)
-        editor_split.setStretchFactor(1, 1)
-
         player_pane = QWidget()
         player_layout = QVBoxLayout(player_pane)
         player_layout.setContentsMargins(4, 4, 4, 4)
@@ -1868,8 +2210,14 @@ class MainWindow(QMainWindow):
         self.video_widget.setMinimumHeight(180)
         player_layout.addWidget(self.video_widget, 1)
         controls = QHBoxLayout()
-        self.play_pause_button = QPushButton("Play")
-        self.stop_playback_button = QPushButton("Stop")
+        self.play_pause_button = QPushButton()
+        self.play_pause_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.play_pause_button.setToolTip("Play")
+        self.play_pause_button.setAccessibleName("Play")
+        self.stop_playback_button = QPushButton()
+        self.stop_playback_button.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
+        self.stop_playback_button.setToolTip("Stop")
+        self.stop_playback_button.setAccessibleName("Stop")
         self.play_pause_button.setEnabled(False)
         self.stop_playback_button.setEnabled(False)
         self.position_slider = QSlider(Qt.Horizontal)
@@ -1884,6 +2232,9 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.stop_playback_button)
         controls.addWidget(self.position_slider, 1)
         controls.addWidget(self.media_time_label)
+        self.autoselect_my_subtitle = QCheckBox("Autoselect My Subtitle")
+        self.autoselect_my_subtitle.setChecked(False)
+        controls.addWidget(self.autoselect_my_subtitle)
         controls.addWidget(QLabel("Volume"))
         controls.addWidget(self.volume_slider)
         player_layout.addLayout(controls)
@@ -1896,32 +2247,97 @@ class MainWindow(QMainWindow):
         self.media_player.setAudioOutput(self.audio_output)
         self.media_player.setVideoSink(self.video_widget.video_sink)
 
-        right_split = QSplitter(Qt.Vertical)
-        right_split.addWidget(player_pane)
-        right_split.addWidget(editor_split)
-        right_split.setStretchFactor(0, 1)
-        right_split.setStretchFactor(1, 2)
-        right_split.setSizes([400, 560])
-        split.addWidget(right_split)
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-        split.setSizes([820, 1100])
-        main_layout.addWidget(split, 1)
+        self.workspace = QMainWindow(main_root)
+        self.workspace.setObjectName("workspace")
+        self.workspace.setWindowFlags(Qt.Widget)
+        self.workspace.setDockNestingEnabled(True)
+        self.workspace.setDockOptions(
+            QMainWindow.DockOption.AllowNestedDocks | QMainWindow.DockOption.AnimatedDocks
+        )
+        generated_scroll = QScrollArea()
+        generated_scroll.setWidgetResizable(True)
+        generated_scroll.setWidget(generated_pane)
+        generated_scroll.setMinimumWidth(220)
+        fixed_scroll = QScrollArea()
+        fixed_scroll.setWidgetResizable(True)
+        fixed_scroll.setWidget(fixed_pane)
+        fixed_scroll.setMinimumWidth(220)
+        self.subtitle_scroll_areas = (generated_scroll, fixed_scroll)
+        self.workspace_docks = {
+            "OCR Controls": WorkspaceDock("OCR Controls", left_scroll, self.workspace),
+            "Video Player": WorkspaceDock("Video Player", player_pane, self.workspace),
+            "Generated Subtitle": WorkspaceDock("Generated Subtitle", generated_scroll, self.workspace),
+            "My Subtitle": WorkspaceDock("My Subtitle", fixed_scroll, self.workspace),
+            "Log": WorkspaceDock("Log", log_pane, self.workspace),
+        }
+        controls_dock = self.workspace_docks["OCR Controls"]
+        player_dock = self.workspace_docks["Video Player"]
+        generated_dock = self.workspace_docks["Generated Subtitle"]
+        fixed_dock = self.workspace_docks["My Subtitle"]
+        self.log_dock = self.workspace_docks["Log"]
+        self.workspace.addDockWidget(Qt.LeftDockWidgetArea, controls_dock)
+        self.workspace.addDockWidget(Qt.RightDockWidgetArea, player_dock)
+        self.workspace.splitDockWidget(player_dock, generated_dock, Qt.Vertical)
+        self.workspace.splitDockWidget(generated_dock, fixed_dock, Qt.Horizontal)
+        self.workspace.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
+        self.log_dock.hide()
+        for dock in self.workspace_docks.values():
+            self.window_menu.addAction(dock.toggleViewAction())
+        self.workspace.resizeDocks([controls_dock, player_dock], [820, 1100], Qt.Horizontal)
+        self.workspace.resizeDocks([player_dock, generated_dock], [400, 560], Qt.Vertical)
+        self.workspace_layouts: dict[str, QByteArray] = {}
+        self.active_layout = "OCR"
+        self.register_workspace_layout("OCR", self.workspace.saveState())
+        self.layout_tabs.currentChanged.connect(self._layout_tab_changed)
+        main_layout.addWidget(self.workspace, 1)
         footer = QHBoxLayout()
         footer.addStretch(1)
         footer.addWidget(QSizeGrip(main_root))
         main_layout.addLayout(footer)
         self.setCentralWidget(main_root)
 
+    def register_workspace_layout(self, name: str, state: QByteArray) -> None:
+        if name in self.workspace_layouts:
+            raise ValueError(f"Workspace layout already exists: {name}")
+        self.workspace_layouts[name] = QByteArray(state)
+
+    def activate_workspace_layout(self, name: str) -> None:
+        if name == self.active_layout:
+            return
+        previous = self.active_layout
+        self.workspace_layouts[previous] = self.workspace.saveState()
+        if not self.workspace.restoreState(self.workspace_layouts[name]):
+            self.workspace.restoreState(self.workspace_layouts[previous])
+            QMessageBox.warning(self, "Layout", f"Could not restore the {name} workspace layout.")
+            return
+        self.active_layout = name
+        for index in range(self.layout_tabs.count()):
+            if self.layout_tabs.tabText(index) == name:
+                blocked = self.layout_tabs.blockSignals(True)
+                self.layout_tabs.setCurrentIndex(index)
+                self.layout_tabs.blockSignals(blocked)
+                break
+
+    def _layout_tab_changed(self, index: int) -> None:
+        name = self.layout_tabs.tabText(index)
+        if name in self.workspace_layouts:
+            self.activate_workspace_layout(name)
+        else:
+            QMessageBox.information(self, "Layout", f"{name} is not yet available.")
+        if name != self.active_layout:
+            for active_index in range(self.layout_tabs.count()):
+                if self.layout_tabs.tabText(active_index) == self.active_layout:
+                    blocked = self.layout_tabs.blockSignals(True)
+                    self.layout_tabs.setCurrentIndex(active_index)
+                    self.layout_tabs.blockSignals(blocked)
+                    break
+
     def _make_editor_pane(self, title: str, editable: bool):
-        table = QTableWidget(0, 4)
-        table.setHorizontalHeaderLabels(["#", "Start", "End", "Caption"])
+        table = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels(["#", "Start", "End", "Caption", "Select"])
         table.verticalHeader().setVisible(False)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        table.setSelectionMode(
-            QAbstractItemView.ExtendedSelection if editable
-            else QAbstractItemView.SingleSelection
-        )
+        table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         table.setWordWrap(True)
         table.setAlternatingRowColors(True)
         table.setEditTriggers(
@@ -1929,13 +2345,15 @@ class MainWindow(QMainWindow):
             if editable
             else QAbstractItemView.NoEditTriggers
         )
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
-        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
-        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
-        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.horizontalHeader().moveSection(4, 0)
         table.setColumnWidth(0, 42)
         table.setColumnWidth(1, 105)
         table.setColumnWidth(2, 105)
+        table.setColumnWidth(3, 300)
+        table.setColumnWidth(4, 48)
+        table.setItemDelegateForColumn(3, CaptionDelegate(table))
         return table, QLabel(title)
 
     def _connect_ui(self) -> None:
@@ -1945,19 +2363,26 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _checked=False, folder_key=key: self.choose_project_folder(folder_key))
         self.refresh_button.clicked.connect(self.refresh_videos)
         self.project_edit.editingFinished.connect(self.project_root_changed)
+        self.import_subtitle_action.triggered.connect(self.import_my_subtitle)
+        self.export_subtitle_action.triggered.connect(self.export_my_subtitle)
         self.new_project_action.triggered.connect(self.new_project)
         self.open_project_action.triggered.connect(self.open_project)
         self.project_settings_action.triggered.connect(self.open_project_settings)
         self.ocr_options_action.triggered.connect(self.open_ocr_options)
         self.training_options_action.triggered.connect(self.open_training_options)
+        self.about_action.triggered.connect(self.show_about)
         self.title_bar.dark_toggle.toggled.connect(self.set_dark_mode)
-        self.video_table.currentCellChanged.connect(lambda *_: self.update_editor())
+        self.video_table.currentCellChanged.connect(self._video_selection_changed)
         self.video_widget.clicked.connect(self.toggle_video_playback)
         self.play_pause_button.clicked.connect(self.toggle_video_playback)
         self.stop_playback_button.clicked.connect(self.stop_video_playback)
         self.position_slider.sliderMoved.connect(self.media_player.setPosition)
         self.volume_slider.valueChanged.connect(
             lambda value: self.audio_output.setVolume(value / 100)
+        )
+        self.autoselect_my_subtitle.toggled.connect(
+            lambda checked: self._update_player_subtitle(self.media_player.position())
+            if checked else None
         )
         self.media_player.durationChanged.connect(self._player_duration_changed)
         self.media_player.positionChanged.connect(self._player_position_changed)
@@ -1977,7 +2402,16 @@ class MainWindow(QMainWindow):
         self.fixed_grid.currentCellChanged.connect(
             lambda row, _column, *_: self._sync_editor_selection(self.generated_grid, row)
         )
-        self.fixed_grid.itemSelectionChanged.connect(self._refresh_selected_caption_views)
+        for table in (self.generated_grid, self.fixed_grid):
+            table.itemSelectionChanged.connect(lambda grid=table: self._caption_selection_changed(grid))
+            table.horizontalHeader().sectionResized.connect(lambda *_: self._align_editor_rows())
+        for area in (*self.subtitle_scroll_areas, self.generated_grid, self.fixed_grid):
+            area.horizontalScrollBar().rangeChanged.connect(
+                lambda *_: QTimer.singleShot(0, self._sync_subtitle_scrollbars)
+            )
+        generated_scroll, fixed_scroll = self.subtitle_scroll_areas
+        generated_scroll.verticalScrollBar().valueChanged.connect(fixed_scroll.verticalScrollBar().setValue)
+        fixed_scroll.verticalScrollBar().valueChanged.connect(generated_scroll.verticalScrollBar().setValue)
         self.generated_grid.verticalScrollBar().valueChanged.connect(
             self.fixed_grid.verticalScrollBar().setValue
         )
@@ -1985,6 +2419,8 @@ class MainWindow(QMainWindow):
             self.generated_grid.verticalScrollBar().setValue
         )
         self.copy_generated_button.clicked.connect(self.copy_generated_to_fixed)
+        self.process_caption_button.clicked.connect(lambda: self.start_batch("caption"))
+        self.select_bad_captions_button.clicked.connect(self.select_bad_captions)
         self.output_format.currentIndexChanged.connect(self.refresh_videos)
         self.output_project.toggled.connect(self.output_location_changed)
         self.output_next_to.toggled.connect(self.output_location_changed)
@@ -2007,12 +2443,17 @@ class MainWindow(QMainWindow):
         self.training_advanced_button.clicked.connect(self.open_settings)
         self.build_dataset_button.clicked.connect(self.build_training_dataset)
         self.learn_button.clicked.connect(self.learn_from_subtitles)
-        self.run_button.clicked.connect(self.start_batch)
+        self.run_button.clicked.connect(lambda: self.start_batch())
+        self.run_from_position_button.clicked.connect(lambda: self.start_batch("position"))
         self.stop_button.clicked.connect(self.stop_batch)
+        self.log_button.clicked.connect(self.show_log)
         self.clear_log_button.clicked.connect(self.log.clear)
         self.save_fixed_button.clicked.connect(lambda: self.save_fixed(show_errors=True))
         self.reload_fixed_button.clicked.connect(self.reload_fixed)
+        self.style_fixed_button.clicked.connect(self.edit_subtitle_style)
         self.delete_fixed_button.clicked.connect(self.delete_fixed_cue)
+        self.rtl_button.clicked.connect(self.fix_selected_rtl)
+        self.rtl_all_button.clicked.connect(self.fix_all_rtl)
         self.fixed_grid.cellChanged.connect(self.on_fixed_cell_changed)
         self.fixed_grid.cellClicked.connect(self._fixed_cell_clicked)
         self.generated_grid.cellDoubleClicked.connect(
@@ -2096,6 +2537,20 @@ class MainWindow(QMainWindow):
                 self.folder_edits[key].setText(str(root / default_folder))
         self.training_dir.setText(self.folder_edits["TrainingDataDir"].text())
         self._project_settings_load_failed = False
+        try:
+            values = self._collect_project_settings()
+            source = self._project_file()
+            target = source.with_name(project_json_filename(values["ProjectName"]))
+            new_project = (
+                not source.exists() and not target.exists()
+                and not any(path.is_file() for path in root.glob(f"*{PROJECT_FILE_SUFFIX}"))
+            )
+            if new_project:
+                for key in PROJECT_FOLDER_KEYS:
+                    Path(values[key]).mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Project settings", f"Could not prepare project folders:\n{exc}")
+            return
         if not self._save_project_settings():
             return
         path = self._project_file()
@@ -2106,6 +2561,30 @@ class MainWindow(QMainWindow):
             self._save_settings()
         self.refresh_videos()
         self.project_dialog.accept()
+        if new_project:
+            choice = QMessageBox.question(
+                self, "Project files created",
+                "Project files created. Only video files in the Videos folder will be shown and processed. "
+                "Would you like to search and move any video file to the Videos folder?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if choice == QMessageBox.Yes:
+                try:
+                    moved = move_project_root_videos(root, Path(values["VideosFolder"]))
+                    details = "\n".join(
+                        name if name == destination else f"{name} → {destination}"
+                        for name, destination in moved
+                    )
+                    QMessageBox.information(
+                        self, "Move videos",
+                        f"Moved {len(moved)} video file(s)." + (f"\n\n{details}" if details else ""),
+                    )
+                except OSError as exc:
+                    QMessageBox.warning(
+                        self, "Move videos",
+                        f"Video moving stopped. Files already moved remain in the Videos folder.\n\n{exc}",
+                    )
+                self.refresh_videos()
 
     def new_project(self, _checked: bool = False) -> None:
         self.open_project_settings(new_project=True)
@@ -2266,6 +2745,7 @@ class MainWindow(QMainWindow):
         self.project_label.setText(
             f"Project: {applied['ProjectName']}  —  {root}"
         )
+        self.title_bar.set_project_name(str(applied["ProjectName"]))
         self._active_project = project_file.resolve()
         self._last_project_root = root
         self._project_settings_load_failed = False
@@ -2393,6 +2873,31 @@ class MainWindow(QMainWindow):
             )
         else:
             app.setStyleSheet("")
+        tab_text = "#e1e4e8" if enabled else "#25282d"
+        tab_background = "#292d33" if enabled else "#f1f3f5"
+        tab_selected = "#3e5e7d" if enabled else "#cbdff3"
+        tab_hover = "#424851" if enabled else "#e1e9f1"
+        tab_border = "#59616c" if enabled else "#adb8c3"
+        self.layout_tabs.setStyleSheet(
+            f"QTabBar {{ background: {tab_background}; }}"
+            "QTabBar::tab {"
+            f"color: {tab_text}; background: {tab_background};"
+            f"border: 1px solid {tab_border};"
+            "padding: 4px 12px;"
+            "}"
+            f"QTabBar::tab:hover {{ background: {tab_hover}; }}"
+            f"QTabBar::tab:selected {{ background: {tab_selected}; }}"
+        )
+        separator = "#707984" if enabled else "#9099a3"
+        separator_hover = "#95a6b8" if enabled else "#617d98"
+        self.workspace.setStyleSheet(
+            "QMainWindow#workspace::separator {"
+            f"background: {separator}; width: 2px; height: 2px;"
+            "}"
+            "QMainWindow#workspace::separator:hover {"
+            f"background: {separator_hover};"
+            "}"
+        )
         app.setPalette(palette)
         self.title_bar.set_dark_mode(enabled)
         self.title_bar.dark_toggle.blockSignals(True)
@@ -2404,6 +2909,42 @@ class MainWindow(QMainWindow):
         self._apply_dark_mode(enabled)
         if self.project_override is None:
             self._save_settings()
+
+    def show_about(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("About Zimbo")
+        dialog.setModal(True)
+        dialog.resize(480, 440)
+        layout = QVBoxLayout(dialog)
+        image = QLabel(dialog)
+        image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pixmap = QPixmap(str(resource_path("Zimbo_About.png")))
+        image.setPixmap(
+            pixmap.scaled(
+                QSize(340, 230),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        layout.addWidget(image)
+        details = QLabel(dialog)
+        details.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        details.setWordWrap(True)
+        details.setOpenExternalLinks(True)
+        commit_url = f"{__github_url__}/commit/{__commit__}"
+        details.setText(
+            f"<b style='font-size: 18px;'>Zimbo {__version__}</b><br>"
+            "Intelligent Subtitle Workstation<br><br>"
+            f"GitHub project: <a href='{__github_url__}'>{__github_url__}</a><br>"
+            f"Previous GitHub commit: <a href='{commit_url}'>{__commit__}</a> "
+            f"[{__commit_date__}]<br><br>"
+            "Created by Mano Dory"
+        )
+        layout.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok, dialog)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def _output_folder(self, video_dir: Path) -> Path:
         if self.output_next_to.isChecked():
@@ -2575,6 +3116,11 @@ class MainWindow(QMainWindow):
         value = item.data(Qt.UserRole)
         return Path(value) if value else None
 
+    def _video_selection_changed(self, *_args) -> None:
+        if self.batch_process is not None and not self._selecting_batch_video:
+            self.follow_batch_video = False
+        self.update_editor()
+
     def _checked_videos(self) -> list[Path]:
         paths = []
         for row in range(self.video_table.rowCount()):
@@ -2674,21 +3220,34 @@ class MainWindow(QMainWindow):
                 self._append_log(f"Could not load My Subtitle playback cue {row + 1}: {exc}")
                 continue
             if end > start:
-                entries.append((start, end, text))
+                entries.append((start, end, text, row))
         self.fixed_playback_entries = entries
         self._update_player_subtitle(self.media_player.position())
 
     def _update_player_subtitle(self, position: int) -> None:
         position_seconds = position / 1000
-        text = next(
+        active_cue = next(
             (
-                caption
-                for start, end, caption in self.fixed_playback_entries
+                (caption, row)
+                for start, end, caption, row in self.fixed_playback_entries
                 if start <= position_seconds < end
             ),
-            "",
+            ("", -1),
         )
+        text, row = active_cue
         self.video_widget.set_subtitle(text)
+        if self.autoselect_my_subtitle.isChecked() and row >= 0:
+            self._select_fixed_playback_cue(row)
+
+    def _select_fixed_playback_cue(self, row: int) -> None:
+        if row >= self.fixed_grid.rowCount() or self.fixed_grid.currentRow() == row:
+            return
+        self.fixed_grid.setCurrentCell(row, 0)
+        self.fixed_grid.selectRow(row)
+        self.fixed_grid.scrollToItem(
+            self.fixed_grid.item(row, 0),
+            QAbstractItemView.PositionAtCenter,
+        )
 
     def _player_media_status_changed(
         self, status: QMediaPlayer.MediaStatus
@@ -2743,9 +3302,12 @@ class MainWindow(QMainWindow):
     def _player_playback_state_changed(
         self, state: QMediaPlayer.PlaybackState
     ) -> None:
-        self.play_pause_button.setText(
-            "Pause" if state == QMediaPlayer.PlaybackState.PlayingState else "Play"
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.play_pause_button.setIcon(
+            self.style().standardIcon(QStyle.SP_MediaPause if playing else QStyle.SP_MediaPlay)
         )
+        self.play_pause_button.setToolTip("Pause" if playing else "Play")
+        self.play_pause_button.setAccessibleName("Pause" if playing else "Play")
 
     def _player_error(
         self, _error: QMediaPlayer.Error, error_string: str
@@ -2767,7 +3329,19 @@ class MainWindow(QMainWindow):
         if generated is None:
             self._clear_editor(f"No subtitle output yet for {video.name}.")
             return
-        fixed = generated.with_name(f"{generated.stem}_my{generated.suffix}")
+        try:
+            if generated == self.current_generated and self.editor_loaded and self.current_fixed is not None:
+                fixed = self.current_fixed
+            else:
+                preferred = load_my_subtitle_format(generated) if generated.suffix.lower() != ".ass" else None
+                suffix = ".ass" if preferred == "ass" else generated.suffix
+                fixed = generated.with_name(f"{generated.stem}_my{suffix}")
+                if preferred and not fixed.is_file():
+                    raise ValueError(f"The preferred My Subtitle file is missing: {fixed}")
+        except (OSError, ValueError) as exc:
+            self._append_log(f"Could not load My Subtitle preference: {exc}\n")
+            self.fixed_status_label.setText(f"Could not load My Subtitle preference: {exc}")
+            return
         if generated != self.current_generated:
             old_fixed = generated.with_name(f"{generated.stem}_fixed{generated.suffix}")
             try:
@@ -2781,6 +3355,7 @@ class MainWindow(QMainWindow):
                 return
             self.current_generated = generated
             self.current_fixed = fixed
+            self.saved_fixed_path = None
             self.generated_fingerprint = None
             self.last_fixed_hash = None
             self.external_hash = None
@@ -2789,6 +3364,8 @@ class MainWindow(QMainWindow):
             self.editor_loaded = False
             self.fixed_document = None
             self.fixed_dirty = False
+            self.style_fixed_button.setEnabled(False)
+            self.video_widget.set_subtitle_style(None)
             self.deleted_cues = {}
             self._set_entries(self.generated_grid, [])
             self._set_entries(self.fixed_grid, [])
@@ -2816,8 +3393,10 @@ class MainWindow(QMainWindow):
                 generated_doc = read_document(generated)
                 unmatched_deletions = []
                 if not self.editor_loaded:
+                    self.current_fixed = fixed
                     fixed_hash = file_hash(fixed) if fixed.is_file() else None
-                    deleted_cues = (
+                    self.saved_fixed_path = fixed if fixed_hash is not None else None
+                    saved_deletions = (
                         load_deleted_cues(self._base(), generated) if fixed_hash else {}
                     )
                     fixed_doc = read_document(fixed if fixed_hash else generated)
@@ -2827,13 +3406,34 @@ class MainWindow(QMainWindow):
                     if empty_fixed:
                         fixed_doc = generated_doc
                     self.fixed_document = fixed_doc
+                    self.style_fixed_button.setEnabled(fixed_doc["format"] == "ass")
+                    self._update_subtitle_style_preview()
                     self.last_fixed_hash = fixed_hash
-                    fixed_entries = [
+                    fixed_entries: list[dict] = [
                         dict(entry, _source_index=index)
                         for index, entry in enumerate(
                             [] if empty_fixed else fixed_doc["entries"]
                         )
                     ]
+                    if fixed_hash is None:
+                        for entry in fixed_entries:
+                            entry["text"] = fix_rtl_unicode_controls(entry["text"])
+                    deleted_cues = {}
+                    fixed_entries = align_fixed_entries(
+                        generated_doc["entries"], fixed_entries, allow_missing=True, populate_rtl=True
+                    )
+                    if fixed_hash:
+                        for index, entry in enumerate(fixed_entries[:len(generated_doc["entries"])], start=1):
+                            if entry.get("_source_index") is None:
+                                generated_entry = generated_doc["entries"][index - 1]
+                                deleted_cues[index] = saved_deletions.get(index, {
+                                    "start": generated_entry["start"],
+                                    "end": generated_entry["end"],
+                                    "fixed_start": generated_entry["start"],
+                                    "fixed_end": generated_entry["end"],
+                                })
+                                entry["_deleted"] = True
+                                entry["text"] = "[Deleted]"
                 else:
                     deleted_cues = {}
                     for cue in self.deleted_cues.values():
@@ -2842,6 +3442,14 @@ class MainWindow(QMainWindow):
                             index for index, entry in enumerate(generated_doc["entries"], start=1)
                             if abs(timestamp_to_seconds(entry["start"]) - start) < 0.001
                         ]
+                        if len(matches) > 1:
+                            end = timestamp_to_seconds(cue["end"])
+                            exact_matches = [
+                                index for index in matches
+                                if abs(timestamp_to_seconds(generated_doc["entries"][index - 1]["end"]) - end) < 0.001
+                            ]
+                            if len(exact_matches) == 1:
+                                matches = exact_matches
                         if len(matches) > 1 or (matches and matches[0] in deleted_cues):
                             raise ValueError("Cannot safely align a deleted cue with the updated OCR output.")
                         if matches:
@@ -2849,12 +3457,13 @@ class MainWindow(QMainWindow):
                         else:
                             unmatched_deletions.append(cue)
                     fixed_entries = self._fixed_entries()
-                fixed_entries = align_fixed_entries(
-                    generated_doc["entries"],
-                    fixed_entries,
-                    deleted_cues=deleted_cues,
-                    allow_missing=True,
-                )
+                    fixed_entries = align_fixed_entries(
+                        generated_doc["entries"],
+                        fixed_entries,
+                        deleted_cues=deleted_cues,
+                        allow_missing=True,
+                        populate_rtl=True,
+                    )
                 for cue in unmatched_deletions:
                     fixed_entries.append({
                         "start": cue.get("fixed_start") or cue["start"],
@@ -2868,18 +3477,37 @@ class MainWindow(QMainWindow):
                 self.generated_fingerprint = fingerprint
                 self.editor_loaded = True
                 self.deleted_cues = deleted_cues
-                selected_row = self.fixed_grid.currentRow()
+                selection_state = [
+                    (table.currentRow(), table.currentColumn(),
+                     [index.row() for index in table.selectionModel().selectedRows()])
+                    for table in (self.generated_grid, self.fixed_grid)
+                ]
                 self._set_entries(self.generated_grid, generated_doc["entries"])
                 self._set_entries(self.fixed_grid, fixed_entries)
-                if 0 <= selected_row < self.fixed_grid.rowCount():
-                    self.fixed_grid.setCurrentCell(selected_row, 0)
-                    self.generated_grid.setCurrentCell(selected_row, 0)
-                    self._sync_editor_selection(self.fixed_grid, selected_row)
+                for table, (current_row, current_column, selected_rows) in zip(
+                    (self.generated_grid, self.fixed_grid), selection_state
+                ):
+                    blocked = table.blockSignals(True)
+                    selection = table.selectionModel()
+                    selection.clearSelection()
+                    if 0 <= current_row < table.rowCount():
+                        selection.setCurrentIndex(
+                            table.model().index(current_row, max(0, current_column)),
+                            QItemSelectionModel.NoUpdate,
+                        )
+                    for row in selected_rows:
+                        if row < table.rowCount():
+                            selection.select(
+                                table.model().index(row, 0),
+                                QItemSelectionModel.Select | QItemSelectionModel.Rows,
+                            )
+                    table.blockSignals(blocked)
+                    self._caption_selection_changed(table)
                 self._refresh_fixed_playback_entries()
                 self._align_editor_rows()
                 self._refresh_selected_caption_views()
                 self.fixed_status_label.setText(
-                    "Unsaved changes." if self.fixed_dirty else "Staged; click Save _my to write the file."
+                    "Unsaved changes." if self.fixed_dirty else "Staged; click Save to write the file."
                 )
                 self.save_fixed_button.setEnabled(True)
                 self.reload_fixed_button.setEnabled(True)
@@ -2907,9 +3535,12 @@ class MainWindow(QMainWindow):
         self._cancel_crop_capture()
         self.current_generated = None
         self.current_fixed = None
+        self.saved_fixed_path = None
         self.deleted_cues = {}
         self.fixed_document = None
         self.fixed_dirty = False
+        self.style_fixed_button.setEnabled(False)
+        self.video_widget.set_subtitle_style(None)
         self.fixed_playback_entries = []
         self.video_widget.set_subtitle("")
         self.generated_fingerprint = None
@@ -2934,10 +3565,17 @@ class MainWindow(QMainWindow):
         self.updating_grids = True
         table.blockSignals(True)
         table.setRowCount(len(entries))
+        selected_rows = {index.row() for index in table.selectionModel().selectedRows()}
         for row, entry in enumerate(entries):
-            values = [str(row + 1), str(entry["start"]), str(entry["end"]), str(entry["text"])]
+            start, end = str(entry["start"]), str(entry["end"])
+            if table is self.fixed_grid and self.fixed_document and self.fixed_document["format"] == "ass":
+                start = timestamp_to_ass(start) if "," in start else start
+                end = timestamp_to_ass(end) if "," in end else end
+            values = [str(row + 1), start, end, str(entry["text"])]
             for col, value in enumerate(values):
                 cell = QTableWidgetItem(value)
+                if col == 3 and OCR_REVIEW_MARKER in value:
+                    cell.setForeground(QBrush(QColor("#df5353")))
                 if col == 0:
                     cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     if table is self.fixed_grid:
@@ -2947,12 +3585,93 @@ class MainWindow(QMainWindow):
                         cell.setData(Qt.UserRole, entry.get("_source_index"))
                         cell.setData(Qt.UserRole + 1, entry.get("_settings"))
                 table.setItem(row, col, cell)
+            checkbox = QCheckBox()
+            # Focusing a cell widget makes the table replace its multi-selection.
+            checkbox.setFocusPolicy(Qt.NoFocus)
+            checkbox.setToolTip(f"Select caption {row + 1}")
+            checkbox.setAccessibleName(f"Select caption {row + 1}")
+            checkbox.setChecked(row in selected_rows)
+            checkbox.toggled.connect(
+                lambda checked, grid=table, selected_row=row: self._caption_checkbox_toggled(grid, selected_row, checked)
+            )
+            table.setCellWidget(row, 4, checkbox)
             if table is self.fixed_grid and entry.get("_deleted"):
                 self._mark_fixed_row_deleted(row)
         table.blockSignals(False)
         self.updating_grids = False
         if table is self.generated_grid:
             self.copy_generated_button.setEnabled(False)
+
+    def _caption_checkbox_toggled(self, table: QTableWidget, row: int, checked: bool) -> None:
+        selection = table.selectionModel()
+        index = table.model().index(row, 0)
+        if checked:
+            selection.setCurrentIndex(index, QItemSelectionModel.NoUpdate)
+        selection.select(
+            index,
+            (QItemSelectionModel.Select if checked else QItemSelectionModel.Deselect)
+            | QItemSelectionModel.Rows,
+        )
+
+    def _selectable_bad_caption_rows(self) -> list[int]:
+        rows = []
+        for row in range(self.generated_grid.rowCount()):
+            if row + 1 in self.deleted_cues:
+                continue
+            gen_start = self.generated_grid.item(row, 1)
+            gen_end = self.generated_grid.item(row, 2)
+            gen_text = self.generated_grid.item(row, 3)
+            my_start = self.fixed_grid.item(row, 1)
+            my_end = self.fixed_grid.item(row, 2)
+            my_text = self.fixed_grid.item(row, 3)
+            if (
+                gen_start is None or gen_end is None or gen_text is None
+                or my_start is None or my_end is None or my_text is None
+            ):
+                continue
+            generated_start, generated_end, generated_text = gen_start.text(), gen_end.text(), gen_text.text()
+            fixed_start, fixed_end, fixed_text = my_start.text(), my_end.text(), my_text.text()
+            if OCR_REVIEW_MARKER not in generated_text:
+                continue
+            if self.fixed_document and self.fixed_document["format"] == "ass":
+                if "," in generated_start:
+                    generated_start = timestamp_to_ass(generated_start)
+                if "," in generated_end:
+                    generated_end = timestamp_to_ass(generated_end)
+            if (
+                generated_start == fixed_start and generated_end == fixed_end
+                and strip_rtl_unicode_controls(generated_text) == strip_rtl_unicode_controls(fixed_text)
+            ):
+                rows.append(row)
+        return rows
+
+    def _update_bad_caption_button(self) -> None:
+        self.select_bad_captions_button.setEnabled(
+            self.current_generated is not None and bool(self._selectable_bad_caption_rows())
+        )
+
+    def select_bad_captions(self) -> None:
+        table = self.generated_grid
+        rows = self._selectable_bad_caption_rows()
+        if not rows:
+            return
+        selection = table.selectionModel()
+        selection.setCurrentIndex(table.model().index(rows[0], 0), QItemSelectionModel.NoUpdate)
+        marked = QItemSelection()
+        for row in rows:
+            index = table.model().index(row, 0)
+            marked.select(index, index)
+        selection.select(marked, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+
+    def _caption_selection_changed(self, table: QTableWidget) -> None:
+        rows = {index.row() for index in table.selectionModel().selectedRows()}
+        for row in range(table.rowCount()):
+            checkbox = table.cellWidget(row, 4)
+            if isinstance(checkbox, QCheckBox):
+                blocked = checkbox.blockSignals(True)
+                checkbox.setChecked(row in rows)
+                checkbox.blockSignals(blocked)
+        self._refresh_selected_caption_views()
 
     def _mark_fixed_row_deleted(self, row: int) -> None:
         was_updating = self.updating_grids
@@ -2992,16 +3711,19 @@ class MainWindow(QMainWindow):
                 if row < table.rowCount():
                     table.setRowHeight(row, height)
 
+    def _sync_subtitle_scrollbars(self) -> None:
+        for areas in (self.subtitle_scroll_areas, (self.generated_grid, self.fixed_grid)):
+            needed = any(area.horizontalScrollBar().maximum() > 0 for area in areas)
+            policy = Qt.ScrollBarAlwaysOn if needed else Qt.ScrollBarAsNeeded
+            for area in areas:
+                if area.horizontalScrollBarPolicy() != policy:
+                    area.setHorizontalScrollBarPolicy(policy)
+
     def _sync_editor_selection(self, target: QTableWidget, row: int) -> None:
         if row >= 0 and row < target.rowCount() and target.currentRow() != row:
             target.setCurrentCell(row, 0)
             target.selectRow(row)
         fixed_row = self.fixed_grid.currentRow()
-        self.copy_generated_button.setEnabled(
-            row >= 0
-            and row < self.fixed_grid.rowCount()
-            and self.current_fixed is not None
-        )
         self.delete_fixed_button.setEnabled(
             0 <= fixed_row < self.fixed_grid.rowCount()
             and self.current_fixed is not None
@@ -3020,6 +3742,7 @@ class MainWindow(QMainWindow):
         self.fixed_caption_editor.setPlainText(
             fixed_item.text() if fixed_item is not None else ""
         )
+        self._color_fixed_caption_editor()
         self.fixed_caption_editor.setEnabled(
             fixed_item is not None
             and self.current_fixed is not None
@@ -3030,9 +3753,27 @@ class MainWindow(QMainWindow):
             bool(selected_rows)
             and self.current_fixed is not None
         )
+        self.rtl_button.setEnabled(
+            self.current_fixed is not None
+            and any(index.row() + 1 not in self.deleted_cues for index in selected_rows)
+        )
+        self.rtl_all_button.setEnabled(
+            self.current_fixed is not None
+            and any(row + 1 not in self.deleted_cues for row in range(self.fixed_grid.rowCount()))
+        )
         self.fixed_caption_editor.blockSignals(False)
 
         generated_row = self.generated_grid.currentRow()
+        selected_generated = self.generated_grid.selectionModel().selectedRows()
+        self._update_bad_caption_button()
+        self.copy_generated_button.setEnabled(
+            self.current_fixed is not None and bool(selected_generated)
+        )
+        self.process_caption_button.setEnabled(
+            self.batch_process is None and self.aux_process is None
+            and self.current_generated is not None and self.current_generated.is_file()
+            and bool(selected_generated)
+        )
         if (
             generated_row < 0
             or generated_row != fixed_row
@@ -3300,6 +4041,7 @@ class MainWindow(QMainWindow):
     def on_fixed_caption_text_changed(self) -> None:
         if self.updating_grids:
             return
+        self._color_fixed_caption_editor()
         selected = self.fixed_grid.selectionModel().selectedRows()
         if len(selected) != 1:
             return
@@ -3309,84 +4051,129 @@ class MainWindow(QMainWindow):
             self.updating_grids = True
             item.setText(self.fixed_caption_editor.toPlainText())
             self.updating_grids = False
+            self._color_caption_item(self.fixed_grid, row)
             self._mark_fixed_dirty()
             self._align_editor_rows()
             self._refresh_fixed_playback_entries()
+            self._update_bad_caption_button()
 
     def copy_generated_to_fixed(self) -> None:
-        row = self.generated_grid.currentRow()
-        if row < 0 or row >= self.fixed_grid.rowCount():
-            self.copy_status_label.setText(
-                "The matching My Subtitle cue row is unavailable; reload the subtitle."
-            )
+        rows = sorted(index.row() for index in self.generated_grid.selectionModel().selectedRows())
+        if not rows:
+            self.copy_status_label.setText("Select generated captions to copy.")
             return
-        source_start = self.generated_grid.item(row, 1)
-        source_end = self.generated_grid.item(row, 2)
-        source_text = self.generated_grid.item(row, 3)
-        target_start = self.fixed_grid.item(row, 1)
-        target_end = self.fixed_grid.item(row, 2)
-        target_text = self.fixed_grid.item(row, 3)
-        if (
-            source_start is None
-            or source_end is None
-            or source_text is None
-            or target_start is None
-            or target_end is None
-            or target_text is None
-        ):
-            self.copy_status_label.setText("Could not copy this subtitle cue.")
-            return
-        source_items = (source_start, source_end, source_text)
-        target_items = (target_start, target_end, target_text)
-        if row + 1 in self.deleted_cues:
-            self.restore_deleted_fixed_cue(
-                row,
-                {
-                    "start": source_start.text(),
-                    "end": source_end.text(),
-                    "text": source_text.text(),
-                },
-            )
-            return
-        copied_values = [item.text() for item in source_items]
+        updates = []
+        for row in rows:
+            if row >= self.fixed_grid.rowCount():
+                self.copy_status_label.setText(
+                    f"Cannot copy caption {row + 1}: the matching My Subtitle row is unavailable; reload."
+                )
+                return
+            source_start = self.generated_grid.item(row, 1)
+            source_end = self.generated_grid.item(row, 2)
+            source_text = self.generated_grid.item(row, 3)
+            target_start = self.fixed_grid.item(row, 1)
+            target_end = self.fixed_grid.item(row, 2)
+            target_text = self.fixed_grid.item(row, 3)
+            if (
+                source_start is None or source_end is None or source_text is None
+                or target_start is None or target_end is None or target_text is None
+                or (row + 1 in self.deleted_cues and self.fixed_grid.item(row, 0) is None)
+            ):
+                self.copy_status_label.setText(f"Could not copy caption {row + 1}; reload the subtitle.")
+                return
+            text = fix_rtl_unicode_controls(source_text.text())
+            start, end = source_start.text(), source_end.text()
+            if self.fixed_document and self.fixed_document["format"] == "ass":
+                start = timestamp_to_ass(start) if "," in start else start
+                end = timestamp_to_ass(end) if "," in end else end
+            entry = {"start": start, "end": end, "text": text}
+            updates.append((row, entry, (target_start, target_end, target_text)))
+        was_updating = self.updating_grids
+        was_blocked = self.fixed_grid.blockSignals(True)
         self.updating_grids = True
-        for item, value in zip(target_items, copied_values):
-            item.setText(value)
-        self.updating_grids = False
+        try:
+            for row, entry, target_items in updates:
+                if row + 1 in self.deleted_cues:
+                    self.restore_deleted_fixed_cue(row, entry, refresh=False)
+                else:
+                    for item, key in zip(target_items, ("start", "end", "text")):
+                        item.setText(entry[key])
+                self._color_caption_item(self.fixed_grid, row)
+        finally:
+            self.fixed_grid.blockSignals(was_blocked)
+            self.updating_grids = was_updating
         self._mark_fixed_dirty()
         self._align_editor_rows()
         self._refresh_fixed_playback_entries()
         self._refresh_selected_caption_views()
-        self.copy_status_label.setText("Copied cue to the staged My Subtitle row.")
+        self.copy_status_label.setText(f"Copied {len(updates)} caption(s) to staged My Subtitle.")
 
-    def restore_deleted_fixed_cue(self, row: int, entry: dict) -> None:
+    def restore_deleted_fixed_cue(self, row: int, entry: dict, *, refresh: bool = True) -> None:
         if row + 1 not in self.deleted_cues:
             return
         self.deleted_cues.pop(row + 1)
+        was_updating = self.updating_grids
+        was_blocked = self.fixed_grid.blockSignals(True)
         self.updating_grids = True
-        self.fixed_grid.blockSignals(True)
-        for column in range(self.fixed_grid.columnCount()):
-            item = self.fixed_grid.item(row, column)
-            font = item.font()
-            font.setStrikeOut(False)
-            item.setFont(font)
-            item.setForeground(QBrush(self.fixed_grid.palette().color(QPalette.ColorRole.Text)))
-            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsEditable if column else Qt.NoItemFlags))
-        marker = self.fixed_grid.item(row, 0)
-        marker.setText(f"✓ {row + 1}")
-        marker.setForeground(QBrush(QColor("#35a85b")))
-        for column, key in ((1, "start"), (2, "end"), (3, "text")):
-            self.fixed_grid.item(row, column).setText(entry[key])
-        self.fixed_grid.blockSignals(False)
-        self.updating_grids = False
-        self._mark_fixed_dirty()
-        self._refresh_fixed_playback_entries()
-        self._refresh_selected_caption_views()
-        self.copy_status_label.setText("Restored cue in the staged subtitle.")
+        try:
+            for column in range(self.fixed_grid.columnCount()):
+                item = self.fixed_grid.item(row, column)
+                if item is None:
+                    continue
+                font = item.font()
+                font.setStrikeOut(False)
+                item.setFont(font)
+                item.setForeground(QBrush(self.fixed_grid.palette().color(QPalette.ColorRole.Text)))
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsEditable if column else Qt.NoItemFlags))
+            marker = self.fixed_grid.item(row, 0)
+            marker.setText(f"✓ {row + 1}")
+            marker.setForeground(QBrush(QColor("#35a85b")))
+            for column, key in ((1, "start"), (2, "end"), (3, "text")):
+                self.fixed_grid.item(row, column).setText(entry[key])
+            self._color_caption_item(self.fixed_grid, row)
+        finally:
+            self.fixed_grid.blockSignals(was_blocked)
+            self.updating_grids = was_updating
+        if refresh:
+            self._mark_fixed_dirty()
+            self._refresh_fixed_playback_entries()
+            self._refresh_selected_caption_views()
+            self.copy_status_label.setText("Restored cue in the staged subtitle.")
 
     def delete_fixed_cue(self) -> None:
         for index in self.fixed_grid.selectionModel().selectedRows():
             self._toggle_fixed_cue(index.row())
+
+    def fix_selected_rtl(self) -> None:
+        rows = [index.row() for index in self.fixed_grid.selectionModel().selectedRows()
+                if index.row() + 1 not in self.deleted_cues]
+        self._fix_rtl_rows(rows)
+
+    def fix_all_rtl(self) -> None:
+        self._fix_rtl_rows([
+            row for row in range(self.fixed_grid.rowCount()) if row + 1 not in self.deleted_cues
+        ])
+
+    def _fix_rtl_rows(self, rows: list[int]) -> None:
+        changed = False
+        was_updating = self.updating_grids
+        self.updating_grids = True
+        try:
+            for row in rows:
+                item = self.fixed_grid.item(row, 3)
+                if item is not None:
+                    fixed = fix_rtl_unicode_controls(item.text())
+                    if fixed != item.text():
+                        item.setText(fixed)
+                        changed = True
+        finally:
+            self.updating_grids = was_updating
+        if changed:
+            self._mark_fixed_dirty()
+            self._align_editor_rows()
+            self._refresh_fixed_playback_entries()
+            self._refresh_selected_caption_views()
 
     def _fixed_cell_clicked(self, row: int, column: int) -> None:
         if column == 0:
@@ -3398,11 +4185,20 @@ class MainWindow(QMainWindow):
         if row + 1 in self.deleted_cues:
             saved = self.deleted_cues[row + 1]
             source = self.generated_grid if row < self.generated_grid.rowCount() else self.fixed_grid
+            text = saved.get("_text")
+            if text is None:
+                text = source.item(row, 3).text()
+                if source is self.generated_grid:
+                    text = fix_rtl_unicode_controls(text)
             entry = {
                 "start": saved.get("fixed_start") or source.item(row, 1).text(),
                 "end": saved.get("fixed_end") or source.item(row, 2).text(),
-                "text": saved.get("_text") or source.item(row, 3).text(),
+                "text": text,
             }
+            if self.fixed_document and self.fixed_document["format"] == "ass":
+                for key in ("start", "end"):
+                    if "," in entry[key]:
+                        entry[key] = timestamp_to_ass(entry[key])
             self.restore_deleted_fixed_cue(row, entry)
             return
         marker = self.fixed_grid.item(row, 0)
@@ -3460,14 +4256,69 @@ class MainWindow(QMainWindow):
 
     def on_fixed_cell_changed(self, _row: int, _column: int) -> None:
         if not self.updating_grids:
+            if _column == 3:
+                self._color_caption_item(self.fixed_grid, _row)
             self._mark_fixed_dirty()
             self._align_editor_rows()
             self._refresh_selected_caption_views()
             self._refresh_fixed_playback_entries()
 
+    def _color_caption_item(self, table: QTableWidget, row: int) -> None:
+        item = table.item(row, 3)
+        if item is None:
+            return
+        color = QColor("#df5353") if OCR_REVIEW_MARKER in item.text() else table.palette().color(QPalette.ColorRole.Text)
+        blocked = table.blockSignals(True)
+        item.setForeground(QBrush(color))
+        table.blockSignals(blocked)
+
+    def _color_fixed_caption_editor(self) -> None:
+        self.fixed_caption_editor.setStyleSheet(
+            "color: #df5353;" if OCR_REVIEW_MARKER in self.fixed_caption_editor.toPlainText() else ""
+        )
+
     def _mark_fixed_dirty(self) -> None:
         self.fixed_dirty = True
-        self.fixed_status_label.setText("Unsaved changes. Click Save _my.")
+        self.fixed_status_label.setText("Unsaved changes.")
+
+    def _update_subtitle_style_preview(self) -> None:
+        if self.fixed_document is None or self.fixed_document["format"] != "ass":
+            self.video_widget.set_subtitle_style(None)
+            return
+        try:
+            style = read_ass_style(self.fixed_document)
+            resolution = []
+            for axis, default in (("X", 384), ("Y", 288)):
+                match = re.search(rf"(?im)^\s*PlayRes{axis}\s*:\s*(\d+)\s*$", self.fixed_document["_text"])
+                value = int(match.group(1)) if match else default
+                if value <= 0:
+                    raise ValueError(f"Invalid ASS PlayRes{axis}.")
+                resolution.append(value)
+            self.video_widget.set_subtitle_style(style, (resolution[0], resolution[1]))
+        except ValueError as exc:
+            self.video_widget.set_subtitle_style(None)
+            self._append_log(f"Could not preview ASS style: {exc}")
+
+    def edit_subtitle_style(self) -> None:
+        if self.fixed_document is None:
+            return
+        try:
+            style = read_ass_style(self.fixed_document)
+        except ValueError as exc:
+            QMessageBox.warning(self, "My Subtitle Style", str(exc))
+            return
+        dialog = SubtitleStyleDialog(style, self)
+        while dialog.exec() == QDialog.Accepted:
+            try:
+                updated = update_ass_style(self.fixed_document, dialog.style_values())
+            except ValueError as exc:
+                QMessageBox.warning(self, "My Subtitle Style", str(exc))
+                continue
+            if updated["_text"] != self.fixed_document["_text"]:
+                self.fixed_document = updated
+                self._mark_fixed_dirty()
+                self._update_subtitle_style_preview()
+            return
 
     def _confirm_unsaved_changes(self) -> bool:
         if not self.fixed_dirty:
@@ -3483,6 +4334,121 @@ class MainWindow(QMainWindow):
         if choice == QMessageBox.Discard:
             return True
         return False
+
+    def import_my_subtitle(self) -> None:
+        if self.current_generated is None or self.current_fixed is None or not self.editor_loaded:
+            QMessageBox.information(self, "Import My Subtitle", "Select a video with a generated subtitle first.")
+            return
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Import My Subtitle", str(self.current_fixed.parent),
+            "Subtitle files (*.ass *.srt);;ASS subtitles (*.ass);;SRT subtitles (*.srt)",
+        )
+        if not selected:
+            return
+        try:
+            document = read_document(Path(selected))
+            validate_document(document)
+            if document["format"] == "srt":
+                choice = QMessageBox.question(
+                    self, "Convert SRT to ASS",
+                    "The imported SRT will be converted to ASS. Timing is rounded to centiseconds "
+                    "and some SRT formatting may not be retained. Continue?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if choice != QMessageBox.Yes:
+                    return
+                document = srt_to_ass_document(document)
+            generated_doc = read_document(self.current_generated)
+            imported = [dict(entry, _source_index=index) for index, entry in enumerate(document["entries"])]
+            aligned = align_fixed_entries(generated_doc["entries"], imported, allow_missing=True)
+            deleted = {}
+            for index, entry in enumerate(aligned[:len(generated_doc["entries"])], start=1):
+                if entry.get("_source_index") is None:
+                    original = generated_doc["entries"][index - 1]
+                    deleted[index] = {
+                        "start": original["start"], "end": original["end"],
+                        "fixed_start": timestamp_to_ass(original["start"]),
+                        "fixed_end": timestamp_to_ass(original["end"]),
+                    }
+                    entry["_deleted"] = True
+                    entry["text"] = "[Deleted]"
+            if not self._confirm_unsaved_changes():
+                return
+            target = self.current_generated.with_name(f"{self.current_generated.stem}_my.ass")
+            if target != self.current_fixed and target.is_file():
+                choice = QMessageBox.warning(
+                    self, "Existing ASS subtitle",
+                    f"Saving the import will replace the existing file:\n{target}\n\nContinue?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if choice != QMessageBox.Yes:
+                    return
+            target_hash = (
+                self.last_fixed_hash if target == self.current_fixed
+                else file_hash(target) if target.is_file() else None
+            )
+        except (OSError, ValueError, UnicodeError) as exc:
+            QMessageBox.critical(self, "Import My Subtitle", str(exc))
+            return
+        self.current_fixed = target
+        self.last_fixed_hash = target_hash
+        self.fixed_document = document
+        self.deleted_cues = deleted
+        self.fixed_external_conflict = False
+        self.external_hash = None
+        self.prompted_external_hash = None
+        self.fixed_path_label.setText(str(target))
+        self.fixed_path_label.setToolTip(str(target))
+        self.style_fixed_button.setEnabled(True)
+        self._set_entries(self.fixed_grid, aligned)
+        self._mark_fixed_dirty()
+        self._update_subtitle_style_preview()
+        self._refresh_fixed_playback_entries()
+        self._align_editor_rows()
+        self._refresh_selected_caption_views()
+
+    def export_my_subtitle(self) -> None:
+        source = self.saved_fixed_path
+        if source is None or not source.is_file():
+            QMessageBox.information(self, "Export My Subtitle", "There is no saved My Subtitle to export.")
+            return
+        suffix = source.suffix.lower()
+        selected, _ = QFileDialog.getSaveFileName(
+            self, "Export My Subtitle", str(source),
+            f"{suffix[1:].upper()} subtitles (*{suffix})",
+        )
+        if not selected:
+            return
+        destination = Path(selected)
+        if not destination.suffix:
+            destination = destination.with_suffix(suffix)
+        if destination.suffix.lower() != suffix:
+            QMessageBox.warning(self, "Export My Subtitle", f"Export must use the {suffix} format.")
+            return
+        temporary = None
+        try:
+            if destination.resolve() in {
+                path.resolve() for path in (source, self.current_fixed, self.current_generated) if path is not None
+            }:
+                raise ValueError("Choose a different file for the export.")
+            source_hash = file_hash(source)
+            fd, temp_name = tempfile.mkstemp(prefix=".zimbo-export-", dir=str(destination.parent))
+            temporary = Path(temp_name)
+            os.close(fd)
+            shutil.copyfile(source, temporary)
+            if file_hash(source) != source_hash or file_hash(temporary) != source_hash:
+                raise ValueError("My Subtitle changed during export; retry.")
+            os.replace(temporary, destination)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Export My Subtitle", str(exc))
+            return
+        finally:
+            if temporary is not None and temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError as exc:
+                    QMessageBox.warning(self, "Export My Subtitle", f"Could not remove temporary file {temporary}:\n{exc}")
+        self.fixed_status_label.setText(f"Exported saved My Subtitle to {destination}")
 
     def save_fixed(self, show_errors: bool) -> bool:
         if self.current_fixed is None or self.fixed_document is None:
@@ -3511,6 +4477,15 @@ class MainWindow(QMainWindow):
             self._reindex_fixed_source_rows()
             self._refresh_fixed_playback_entries()
             self.last_fixed_hash = file_hash(self.current_fixed)
+            self.saved_fixed_path = self.current_fixed
+            if self.current_generated is not None and self.current_generated.suffix.lower() != self.current_fixed.suffix.lower():
+                try:
+                    save_my_subtitle_format(self.current_generated)
+                except (OSError, ValueError) as exc:
+                    self.fixed_status_label.setText(f"File saved, but subtitle format preference failed: {exc}")
+                    if show_errors:
+                        QMessageBox.critical(self, "Save My Subtitle", self.fixed_status_label.text())
+                    return False
             self.external_hash = None
             self.prompted_external_hash = None
             self.fixed_external_conflict = False
@@ -3524,7 +4499,7 @@ class MainWindow(QMainWindow):
                     if show_errors:
                         QMessageBox.critical(self, "Save My Subtitle", self.fixed_status_label.text())
                     return False
-            self.fixed_status_label.setText("Saved to the _my file.")
+            self.fixed_status_label.setText("Saved.")
             return True
         except (OSError, ValueError, UnicodeError) as exc:
             self.fixed_status_label.setText(f"Save failed: {exc}")
@@ -3633,15 +4608,27 @@ class MainWindow(QMainWindow):
             )
         return resume_names
 
-    def start_batch(self) -> None:
+    def start_batch(self, mode: str = "batch") -> None:
         base = self._base()
         folders = self._project_folders()
         if not folders["videos"].is_dir():
             QMessageBox.warning(self, "Run OCR", f"Videos folder not found:\n{folders['videos']}")
             return
-        videos = self._checked_videos()
+        targeted = mode in {"position", "caption"}
+        selected_video = self._selected_video_path()
+        videos = [selected_video] if targeted and selected_video is not None else (
+            [] if targeted else self._checked_videos()
+        )
         if not videos:
-            QMessageBox.warning(self, "Run OCR", "Check at least one video first.")
+            QMessageBox.warning(
+                self, "Run OCR", "Select a video first." if targeted else "Check at least one video first."
+            )
+            return
+        if targeted and self.training_collect.isChecked():
+            QMessageBox.warning(
+                self, "Run OCR",
+                "Turn off training-data collection before reprocessing a position or captions.",
+            )
             return
         if self.training_collect.isChecked() and not self.training_dir.text().strip():
             QMessageBox.warning(self, "Run OCR", "Choose a training-data folder.")
@@ -3685,10 +4672,55 @@ class MainWindow(QMainWindow):
             return
 
         fmt = self.output_format.currentText().lower()
-        resume_names = self._plan_batch_outputs(videos, fmt)
-        if resume_names is None:
-            return
-        selected_video = self._selected_video_path()
+        target = None
+        expected_hash = None
+        selected_cues = []
+        player_position = None
+        if targeted:
+            target = self._selected_output_path(videos[0])
+            if target is None and mode == "position":
+                target = output_path_for_run(self._output_folder(videos[0].parent), videos[0].stem, fmt)
+            if target is None or (mode == "caption" and not target.is_file()):
+                QMessageBox.warning(self, "Run OCR", "Select a generated subtitle caption first.")
+                return
+            fmt = target.suffix.lower().lstrip(".")
+            try:
+                expected_hash = file_hash(target) if target.is_file() else "missing"
+            except OSError as exc:
+                QMessageBox.warning(self, "Run OCR", f"Could not inspect generated subtitle: {exc}")
+                return
+            if mode == "caption":
+                selected_rows = sorted(index.row() for index in self.generated_grid.selectionModel().selectedRows())
+                if not selected_rows:
+                    QMessageBox.warning(self, "Run OCR", "Select a generated subtitle caption first.")
+                    return
+                try:
+                    selected_cues = [
+                        [row + 1, timestamp_to_seconds(self.generated_grid.item(row, 1).text()),
+                         timestamp_to_seconds(self.generated_grid.item(row, 2).text())]
+                        for row in selected_rows
+                    ]
+                except ValueError as exc:
+                    QMessageBox.warning(self, "Run OCR", f"Invalid caption timing: {exc}")
+                    return
+            else:
+                player_position = self.media_player.position() / 1000
+                choice = QMessageBox.question(
+                    self, "Run from current position",
+                    f"Reprocess the selected video from {player_position:.2f} seconds? Generated captions from "
+                    "that point onward will be saved as processing advances. Stopping keeps completed captions "
+                    "and unprocessed captions. A caption already in progress will be reprocessed from its start. "
+                    "My Subtitle will not be changed.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if choice != QMessageBox.Yes:
+                    return
+            self.run_output_paths = {videos[0].name: target}
+            resume_names = []
+        else:
+            resume_names = self._plan_batch_outputs(videos, fmt)
+            if resume_names is None:
+                return
         discard_stage_for_run = False
         if (
             selected_video is not None
@@ -3740,6 +4772,17 @@ class MainWindow(QMainWindow):
         if self.engine.currentData() == "surya" and self.settings.get("SuryaInteractiveReview"):
             args.append("-InteractiveReview")
         args.append("-Overwrite")
+        if targeted:
+            args.extend(["-TargetSubtitle", str(target), "-ExpectedHash", expected_hash])
+            if mode == "position":
+                args.extend(["-StartAt", str(player_position)])
+            elif len(selected_cues) > 1:
+                args.extend(["-CueSelection", json.dumps(selected_cues)])
+            else:
+                cue_index, cue_start, cue_end = selected_cues[0]
+                args.extend([
+                    "-CueIndex", str(cue_index), "-CueStart", str(cue_start), "-CueEnd", str(cue_end),
+                ])
         if resume_names:
             args.extend(["-ResumeVideoNames", "|" + "|".join(resume_names) + "|"])
         if self.llm_correct.isChecked():
@@ -3750,10 +4793,20 @@ class MainWindow(QMainWindow):
             args.extend(["-TrainingDataDir", self.training_dir.text().strip()])
 
         self.log.clear()
+        self.ocr_status_label.setText("Preparing OCR…")
+        self.processing_crop_preview.set_placeholder("Waiting for OCR crop…")
         self.progress.setRange(0, max(1, len(videos)))
         self.progress.setValue(0)
+        self.progress.set_action("Starting OCR…")
         self.current_video_label = ""
         self.current_stage_label = ""
+        self.failed_batch_videos = []
+        self.follow_batch_video = True
+        self._progress_output = {False: "", True: ""}
+        self._ollama_run = (
+            (self.llm_host.text().strip(), self.llm_model.text().strip())
+            if self.llm_correct.isChecked() else None
+        )
         process = QProcess(self)
         process.setProgram(self.python)
         process.setArguments(args)
@@ -3771,6 +4824,15 @@ class MainWindow(QMainWindow):
         checkpoint = self.settings.get("SuryaCheckpoint", "")
         if self.engine.currentData() == "surya":
             environment.insert("SURYA_OCR_CHECKPOINT", checkpoint)
+        if self._ollama_run:
+            try:
+                self._ollama_marker_dir = tempfile.TemporaryDirectory(prefix="zimbo-ollama-")
+            except OSError as exc:
+                QMessageBox.critical(self, "Run OCR", f"Could not prepare AI model cleanup:\n{exc}")
+                self._ollama_run = None
+                self._set_running(False)
+                return
+            environment.insert("ZIMBO_OLLAMA_USAGE_MARKER", str(Path(self._ollama_marker_dir.name) / "used"))
         process.setProcessEnvironment(environment)
         process.readyReadStandardOutput.connect(lambda: self._read_process_output(process))
         process.readyReadStandardError.connect(lambda: self._read_process_output(process, True))
@@ -3780,7 +4842,6 @@ class MainWindow(QMainWindow):
         if discard_stage_for_run:
             self.fixed_dirty = False
         self._set_running(True)
-        self.status_label.setText("Starting OCR…")
         process.start()
         self.update_editor()
 
@@ -3789,7 +4850,12 @@ class MainWindow(QMainWindow):
         text = bytes(data).decode("utf-8", errors="replace")
         if text:
             self._append_log(text)
-            self._parse_progress(text)
+            pending = self._progress_output[stderr] + text
+            lines = pending.splitlines(keepends=True)
+            self._progress_output[stderr] = ""
+            if lines and not lines[-1].endswith(("\r", "\n")):
+                self._progress_output[stderr] = lines.pop()
+            self._parse_progress("".join(lines))
             self.update_editor()
 
     def _parse_progress(self, text: str) -> None:
@@ -3798,63 +4864,197 @@ class MainWindow(QMainWindow):
             if video_match and not re.match(r"^[\d.]+%", video_match.group(3)):
                 index, total, name = video_match.groups()
                 self.current_video_label = f"[{index}/{total}] {name}"
+                self.current_stage_label = ""
                 self.progress.setRange(0, max(1, int(total)))
                 self.progress.setValue(min(int(index), self.progress.maximum()))
-                if not self.fixed_dirty:
+                if self.follow_batch_video and not self.fixed_dirty:
                     self._select_video_by_name(name)
+            if line.startswith("Extraction failed") and self.current_video_label not in self.failed_batch_videos:
+                self.failed_batch_videos.append(self.current_video_label)
             llm = LLM_LINE.match(line)
             ocr = OCR_LINE.match(line)
             reocr = REOCR_LINE.match(line)
             if llm:
                 self.current_stage_label = f"LLM correct {llm.group(1)}/{llm.group(2)}: {llm.group(3)}"
             elif ocr:
+                self.ocr_status_label.setText(
+                    f"Processing subtitle {ocr.group(1)} of {ocr.group(2)}"
+                )
                 self.current_stage_label = f"OCR {ocr.group(1)}/{ocr.group(2)}: {ocr.group(3)}"
             elif reocr:
                 self.current_stage_label = f"GPT-4o re-OCR {reocr.group(1)}/{reocr.group(2)}: {reocr.group(3)}"
             elif line.startswith(("Extracting frames @", "Detecting subtitle segments", "Found ", "After merging", "Running local LLM")):
                 self.current_stage_label = line.strip()
-        if self.current_video_label:
-            self.status_label.setText(self.current_video_label)
-        self.stage_label.setText(self.current_stage_label)
+            if line.startswith("frames:"):
+                frame_paths = [
+                    Path(value.strip())
+                    for value in line.removeprefix("frames:").split(", ")
+                    if value.strip()
+                ]
+                frame_path = next((path for path in frame_paths if path.is_file()), None)
+                if frame_path is not None and not self.processing_crop_preview.set_image(frame_path):
+                    self.processing_crop_preview.set_placeholder(
+                        "Could not display the OCR crop."
+                    )
+        failure = f"{len(self.failed_batch_videos)} video(s) failed; see Log" if self.failed_batch_videos else ""
+        parts = [part for part in (failure, self.current_video_label, self.current_stage_label) if part]
+        if parts:
+            action = " — ".join(parts)
+            self.progress.set_action(action)
 
     def _select_video_by_name(self, name: str) -> None:
-        for row in range(self.video_table.rowCount()):
-            if self.video_table.item(row, 0).text() == name:
-                self.video_table.setCurrentCell(row, 0)
-                self.video_table.selectRow(row)
-                self.video_table.scrollToItem(self.video_table.item(row, 0))
-                return
+        was_selecting = self._selecting_batch_video
+        self._selecting_batch_video = True
+        try:
+            for row in range(self.video_table.rowCount()):
+                if self.video_table.item(row, 0).text() == name:
+                    self.video_table.setCurrentCell(row, 0)
+                    self.video_table.selectRow(row)
+                    self.video_table.scrollToItem(self.video_table.item(row, 0))
+                    return
+        finally:
+            self._selecting_batch_video = was_selecting
 
     def _batch_finished(self, exit_code: int, _exit_status) -> None:
         self._read_process_output(self.batch_process)
-        self._set_running(False)
-        self.status_label.setText("Done." if exit_code == 0 else f"Finished with errors/skips (exit code {exit_code}).")
-        self.stage_label.clear()
+        self._read_process_output(self.batch_process, True)
+        for pending in self._progress_output.values():
+            if pending:
+                self._parse_progress(pending)
         self.batch_process = None
+        message = "Done." if exit_code == 0 else f"Finished with errors/skips (exit code {exit_code})."
+        used_ollama, marker_error = self._consume_ollama_usage()
+        if marker_error:
+            self._ollama_run = None
+            self._model_unload_finished(message, marker_error)
+            return
+        if used_ollama and self._ollama_run:
+            host, model = self._ollama_run
+            self._ollama_run = None
+            url = QUrl(host.rstrip("/") + "/api/generate")
+            if not url.isValid() or url.scheme() not in ("http", "https") or not url.host():
+                self._model_unload_finished(message, f"Invalid Ollama host: {host}")
+                return
+            request = QNetworkRequest(url)
+            request.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+            request.setTransferTimeout(10000)
+            payload = json.dumps({"model": model, "keep_alive": 0}).encode("utf-8")
+            self.progress.set_action("Unloading local AI model…")
+            self.stop_button.setEnabled(False)
+            reply = self._ollama_network.post(request, QByteArray(payload))
+            self._ollama_reply = reply
+            reply.finished.connect(lambda: self._handle_model_unload(reply, message))
+            return
+        self._ollama_run = None
+        self._finish_batch(message)
+
+    def _consume_ollama_usage(self) -> tuple[bool, str]:
+        marker_dir = self._ollama_marker_dir
+        self._ollama_marker_dir = None
+        if marker_dir is None:
+            return False, ""
+        error = ""
+        try:
+            (Path(marker_dir.name) / "used").stat()
+            used = True
+        except FileNotFoundError:
+            used = False
+        except OSError as exc:
+            used = False
+            error = f"Could not check AI model usage: {exc}"
+        try:
+            marker_dir.cleanup()
+        except OSError as exc:
+            self._append_log(f"\n[warn] Could not remove AI cleanup marker: {exc}\n")
+        return used, error
+
+    def _handle_model_unload(self, reply: QNetworkReply, message: str) -> None:
+        error = "" if reply.error() == QNetworkReply.NoError else reply.errorString()
+        if not error:
+            try:
+                data = json.loads(bytes(reply.readAll()).decode("utf-8"))
+                if not isinstance(data, dict) or data.get("done") is not True or data.get("done_reason") != "unload":
+                    error = "Ollama did not confirm the unload."
+            except (UnicodeDecodeError, ValueError):
+                error = "Ollama returned an invalid unload response."
+        self._ollama_reply = None
+        reply.deleteLater()
+        self._model_unload_finished(message, error)
+
+    def _model_unload_finished(self, message: str, error: str) -> None:
+        if error:
+            self._append_log(f"\n[warn] Could not unload the local AI model: {error}\n")
+            message += " Model unload failed; see Log."
+            if self._close_after_model_unload:
+                QMessageBox.warning(self, "AI model", f"Could not unload the local AI model:\n{error}")
+        else:
+            self._append_log("\n[info] Local AI model unloaded.\n")
+        self._finish_batch(message)
+        if error:
+            self.show_log()
+
+    def _finish_batch(self, message: str) -> None:
+        self._set_running(False)
+        self.ocr_status_label.setText(message)
+        self.progress.set_action(message)
         self.refresh_videos()
+        if self._close_after_model_unload:
+            self._close_after_model_unload = False
+            QTimer.singleShot(0, self.close)
 
     def _process_error(self, error) -> None:
         if self.batch_process and error == QProcess.FailedToStart:
-            QMessageBox.critical(self, "Could not start OCR", self.batch_process.errorString())
+            error_message = self.batch_process.errorString()
+            QMessageBox.critical(self, "Could not start OCR", error_message)
+            self.batch_process = None
+            self._ollama_run = None
+            self._consume_ollama_usage()
             self._set_running(False)
+            self.ocr_status_label.setText("OCR failed to start")
+            self.progress.set_action("Could not start OCR.")
+            self.progress.setToolTip(error_message)
 
     def _set_running(self, running: bool) -> None:
         for widget in (
-            self.project_edit, self.project_browse, self.refresh_button, self.video_table,
+            self.project_edit, self.project_browse, self.refresh_button,
             self.output_project, self.output_next_to, self.output_format, self.engine, self.language,
             self.consensus, self.fps, self.limit_segments, self.new_version,
             self.resume_existing, self.llm_correct, self.llm_model, self.llm_host, self.glossary, self.glossary_browse,
             self.glossary_clear, self.reocr_flagged, self.training_collect, self.training_dir,
             self.training_browse, self.build_dataset_button, self.learn_button, self.crop_button,
-            self.run_button,
+            self.select_all_button, self.select_none_button, self.select_missing_button, self.run_button,
+            self.run_from_position_button, self.process_caption_button,
         ):
             widget.setEnabled(not running)
+        for row in range(self.video_table.rowCount()):
+            item = self.video_table.item(row, 0)
+            if item is not None:
+                flags = item.flags()
+                item.setFlags(flags & ~Qt.ItemIsUserCheckable if running else flags | Qt.ItemIsUserCheckable)
         self.stop_button.setEnabled(running)
+        if running:
+            self._show_action_log()
+        else:
+            self._hide_action_log_if_idle()
 
     def stop_batch(self) -> None:
         if self.batch_process and self.batch_process.state() != QProcess.NotRunning:
             self.batch_process.kill()
-            self.status_label.setText("Stopping…")
+            self.progress.set_action("Stopping…")
+
+    def show_log(self) -> None:
+        self.log_dock.show()
+        self.log_dock.raise_()
+        if self.log_dock.isFloating():
+            self.log_dock.activateWindow()
+
+    def _show_action_log(self) -> None:
+        self.log_dock.setFloating(False)
+        self.log_dock.show()
+
+    def _hide_action_log_if_idle(self) -> None:
+        if self.batch_process is None and self.aux_process is None:
+            self.log_dock.hide()
 
     def _append_log(self, text: str) -> None:
         self.log.moveCursor(QTextCursor.End)
@@ -3878,9 +5078,12 @@ class MainWindow(QMainWindow):
             return
         video = self.crop_queue.pop(0)
         crop = self._project_folders()["crops"] / f"{video.stem}.txt"
+        crop_args = [str(resource_path("select_crop.py")), str(video), "--out", str(crop)]
+        if self.settings.get("DarkMode"):
+            crop_args.append("--dark-mode")
         self._start_aux_process(
             self.python,
-            [str(resource_path("select_crop.py")), str(video), "--out", str(crop)],
+            crop_args,
             f"Pick crop: {video.name}",
             on_finished=self._start_next_crop,
         )
@@ -3940,27 +5143,38 @@ class MainWindow(QMainWindow):
         )
         def finish(code, _status):
             self._append_log(f"\n{title} finished (exit {code}).\n")
+            if not self.batch_process:
+                self.progress.set_action(f"{title} finished (exit {code}).")
             if self.temp_mapping and self.temp_mapping.exists() and title == "Build training dataset":
                 self.temp_mapping.unlink()
                 self.temp_mapping = None
             self.aux_process = None
             if on_finished:
                 on_finished(code)
+            self._hide_action_log_if_idle()
 
         def process_error(error):
             self._append_log(f"\n{title}: {process.errorString()}\n")
             if error == QProcess.FailedToStart:
+                if not self.batch_process:
+                    self.progress.set_action(f"Could not start {title}.")
                 if self.temp_mapping and self.temp_mapping.exists() and title == "Build training dataset":
                     self.temp_mapping.unlink()
                     self.temp_mapping = None
                 self.aux_process = None
                 if on_finished:
                     on_finished(-1)
+                self._hide_action_log_if_idle()
 
         process.finished.connect(finish)
         process.errorOccurred.connect(process_error)
         self.aux_process = process
+        self._show_action_log()
         self._append_log(f"\n{title}\n")
+        if not self.batch_process:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(0)
+            self.progress.set_action(title)
         process.start()
 
     def _build_ass_dataset(self, pair: dict) -> None:
@@ -4213,6 +5427,10 @@ class MainWindow(QMainWindow):
         self._start_aux_process(self.python, args, "Learn from reviewed subtitles")
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._ollama_reply is not None:
+            self._close_after_model_unload = True
+            event.ignore()
+            return
         if not self._confirm_unsaved_changes():
             event.ignore()
             return
@@ -4227,6 +5445,10 @@ class MainWindow(QMainWindow):
                 return
             self.batch_process.kill()
             self.batch_process.waitForFinished(3000)
+            if self._ollama_reply is not None:
+                self._close_after_model_unload = True
+                event.ignore()
+                return
         if self.aux_process and self.aux_process.state() != QProcess.NotRunning:
             choice = QMessageBox.question(
                 self, "Task is running", "Stop the current task and exit?",
@@ -4251,6 +5473,9 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
+    if "--version" in sys.argv[1:]:
+        print(__version__)
+        return 0
     if "--smoke-test" in sys.argv:
         app = QApplication([])
         if getattr(sys, "frozen", False):
@@ -4296,6 +5521,12 @@ def main() -> int:
                 encoding="utf-8",
             )
             window = MainWindow(project_override=base)
+            if window.about_action.text() != "About Zimbo":
+                raise RuntimeError("The Help > About Zimbo action is missing.")
+            if __version__ not in window.windowTitle():
+                raise RuntimeError("The application version is not shown in the window title.")
+            if not resource_path("Zimbo_About.png").is_file():
+                raise RuntimeError("The About dialog image is unavailable.")
             if (
                 window.windowIcon().pixmap(24, 24).isNull()
                 or window.title_bar.icon_label.pixmap().isNull()
@@ -4303,6 +5534,12 @@ def main() -> int:
                 raise RuntimeError("The main window title-bar icon could not be loaded.")
             if window.new_project_action.text() != "New Project":
                 raise RuntimeError("The Project menu is missing the New Project action.")
+            menu_names = [
+                action.text() for action in window.main_menubar.actions()
+                if action.text()
+            ]
+            if menu_names.index("Window") != menu_names.index("View") + 1:
+                raise RuntimeError("The Window menu is not a top-level menu after View.")
             if window.ocr_dialog.windowTitle() != "OCR Options" or window.training_dialog.windowTitle() != "Training":
                 raise RuntimeError("The Options menu dialogs were not initialized.")
             if not window.video_toggle.isCheckable() or not window.title_bar.dark_toggle.isCheckable():
@@ -4344,8 +5581,12 @@ def main() -> int:
             if fixed_path.exists() or window.fixed_grid.rowCount() != 2:
                 raise RuntimeError("The GUI failed to stage the subtitle without creating _fixed.")
             window._update_player_subtitle(1500)
-            if window.video_widget.subtitle != "A caption":
+            if window.video_widget.subtitle != "\u202bA caption":
                 raise RuntimeError("The active _fixed subtitle was not selected for video display.")
+            window.autoselect_my_subtitle.setChecked(True)
+            window._update_player_subtitle(1500)
+            if window.fixed_grid.currentRow() != 0:
+                raise RuntimeError("Playback did not auto-select the active My Subtitle cue.")
             window._update_player_subtitle(2500)
             if window.video_widget.subtitle:
                 raise RuntimeError("The _fixed subtitle remained visible outside its cue timing.")
@@ -4359,7 +5600,7 @@ def main() -> int:
                 raise RuntimeError("The generated and _fixed cue rows did not stay aligned.")
             if (
                 not window.fixed_caption_editor.isEnabled()
-                or window.fixed_caption_editor.toPlainText() != "Second caption"
+                or window.fixed_caption_editor.toPlainText() != "\u202bSecond caption"
             ):
                 raise RuntimeError("The selected _fixed caption was not loaded into its editor.")
             window._update_generated_crop_preview(1)
@@ -4375,6 +5616,15 @@ def main() -> int:
             window._update_generated_crop_preview(1)
             if window.generated_crop_preview._source_pixmap.isNull():
                 raise RuntimeError("The retained OCR frame was not displayed for its caption.")
+            window._parse_progress(
+                f"[review 1/2] 0:00:01 --> 0:00:02\n"
+                f"frames: {retained_frame_path}\n"
+                f"[1/2] 50.0% | elapsed 1s | avg 1.0s/seg | ETA 1s | kept 1 entries"
+            )
+            if window.ocr_status_label.text() != "Processing subtitle 1 of 2":
+                raise RuntimeError("The OCR subtitle progress counter was not updated.")
+            if window.processing_crop_preview._source_pixmap.isNull():
+                raise RuntimeError("The OCR processing crop preview was not updated.")
             if load_caption_crop(base, generated_path, 2) is None:
                 raise RuntimeError("The retained OCR frame was not saved to project metadata.")
             generated_caption = window.generated_grid.item(1, 3)
@@ -4382,8 +5632,8 @@ def main() -> int:
                 raise RuntimeError("The generated caption row is missing.")
             generated_caption.setText("Copied caption")
             window.copy_generated_button.click()
-            if fixed_path.exists() or window.fixed_grid.item(1, 3).text() != "Copied caption":
-                raise RuntimeError("The Copy >> action failed to stage the matching cue.")
+            if fixed_path.exists() or window.fixed_grid.item(1, 3).text() != "\u202bCopied caption":
+                raise RuntimeError("Populate failed to stage the matching cue.")
             window.fixed_caption_editor.setPlainText("Edited in the caption box")
             window.save_fixed_button.click()
             if read_document(fixed_path)["entries"][1]["text"] != "Edited in the caption box":
@@ -4420,7 +5670,7 @@ def main() -> int:
             if (
                 window.fixed_grid.item(0, 3).text() != "[Deleted]"
                 or [entry["text"] for entry in read_document(fixed_path)["entries"]]
-                != ["A caption", "Edited in the caption box"]
+                != ["\u202bA caption", "Edited in the caption box"]
             ):
                 raise RuntimeError("Toggling a cue did not stage its deletion.")
             if window.fixed_external_conflict:
@@ -4431,17 +5681,17 @@ def main() -> int:
                 raise RuntimeError("The deleted cue placeholder did not survive reloading.")
             window.generated_grid.setCurrentCell(0, 0)
             if not window.copy_generated_button.isEnabled():
-                raise RuntimeError("Copy >> remained disabled on a deleted cue.")
+                raise RuntimeError("Populate remained disabled on a deleted cue.")
             window.copy_generated_button.click()
             window.save_fixed_button.click()
             restored_entries = read_document(fixed_path)["entries"]
             if (
                 [entry["text"] for entry in restored_entries]
-                != ["A caption", "Edited in the caption box"]
+                != ["\u202bA caption", "Edited in the caption box"]
                 or 1 in window.deleted_cues
-                or window.fixed_grid.item(0, 3).text() != "A caption"
+                or window.fixed_grid.item(0, 3).text() != "\u202bA caption"
             ):
-                raise RuntimeError("Copy >> did not restore the deleted cue in its original position.")
+                raise RuntimeError("Populate did not restore the deleted cue in its original position.")
             window.fixed_grid.setCurrentCell(-1, -1)
             if window.fixed_caption_editor.isEnabled():
                 raise RuntimeError("The _fixed caption editor remained enabled without a selection.")

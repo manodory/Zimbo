@@ -5,6 +5,35 @@ subtitles** from video files via OCR, with an optional local-LLM correction
 pass, a PySide6 desktop GUI, and an opt-in pipeline for collecting data to
 later fine-tune the Surya OCR model.
 
+## Versioning
+
+The current version is defined in `bin\zimbo_version.py` and is exposed by
+`python .\bin\zimbo_gui.py --version` and **Help > About Zimbo**. Versions use
+semantic versioning (`MAJOR.MINOR.PATCH`). Release tags use the `v` prefix, for
+example `v0.1.0`.
+
+To release a version, update `__version__`, build and verify the application,
+commit the changes, then tag that commit:
+
+```
+git tag -a v0.1.0 -m "Zimbo 0.1.0"
+git push origin v0.1.0
+```
+
+For a guided release, run the interactive pipeline from the repository root:
+
+```
+python .\bin\commit_pipeline.py
+```
+
+It refreshes Git metadata from `origin`, checks whether the branch is behind,
+shows the pending changes and previous commit, suggests patch/minor/major
+versions, updates release metadata, runs Python syntax checks, GUI smoke tests,
+unit tests, and a Windows build, then asks for final confirmation before
+staging all changes, committing, and creating the `vMAJOR.MINOR.PATCH` tag.
+Use `--dry-run` to run preparation and validation without creating a commit or
+tag, or `--no-fetch` when remote access is unavailable.
+
 ## Requirements
 
 - Python 3.11 (`python` on PATH)
@@ -53,6 +82,11 @@ The OpenAI API key is protected separately in the current
 Windows user's registry. Folder selections display using
 Windows path separators.
 
+Saving a new project creates its missing video, subtitle, crop, training-data,
+and log folders. Zimbo offers to move video files from the project folder
+itself into the Videos folder; subfolders are not searched. Name conflicts are
+renamed rather than overwritten.
+
 On launch, the welcome window offers **Create New Project** and **Open
 Existing Project…**. Creating a project opens Project Settings; opening an
 existing project loads its selected JSON file. **Open Last Project** reopens
@@ -71,7 +105,9 @@ python .\bin\build_windows.py
 
 The build creates the runnable app at `build\Zimbo\Zimbo.exe`, with its
 required `_internal\` folder beside it. Do not run PyInstaller's intermediate
-`bin\build\Zimbo\Zimbo.exe`; it is not the complete application. The EXE
+`bin\build\Zimbo\Zimbo.exe`; it is not the complete application. The built
+EXE reflects the source at build time; rebuild it after source changes.
+The EXE
 packages the GUI; the OCR backend still uses the installed Python 3.11
 environment and OCR packages listed above, plus
 `ffmpeg`/`ffprobe` on `PATH`. Model weights and application-wide settings
@@ -113,13 +149,19 @@ To rebuild the source-mode launcher, run from the project folder:
    **Options > Training…**. The title bar uses Windows-style Segoe UI text,
    standard minimize/maximize/restore/close controls, and a sun/moon theme
    toggle, also available on the welcome screen.
-5. Click **Run**. Above the log pane, two status lines and a progress bar
-   show which video is currently being processed (e.g. "[2/5]
-   episode.mp4") and, on the line below, the current stage within that
-   video (e.g. "OCR 48/225: 21.3% | elapsed 8m12s | avg 10.3s/seg | ETA
-   30m25s | kept 40 entries"), while full detail streams live into
-   the log pane below;
-   **Stop** kills the in-progress batch.
+5. Click **Run**. The progress bar shows the current video and action,
+   including OCR progress and ETA when available. The pinned **Log** panel
+   opens while an action is running and closes when all actions finish. Click
+   **Log** to reopen it; closing it does not stop logging. **Stop** stops the batch.
+   A failed video remains noted in the progress bar while the batch continues.
+   You can select a different video to view its subtitles during a run;
+   changing the checked batch selection is disabled until the run ends.
+   **Run from current position** reprocesses the selected video's generated
+   subtitle from the player's position to the end. If the position is inside
+   a caption, processing starts at that caption's beginning. Completed captions
+   are saved directly to the Generated Subtitle as processing advances.
+   Earlier and unprocessed captions remain visible; stopping or a failure keeps
+   the completed captions. My Subtitle is not changed.
 
 ## GUI reference
 
@@ -137,6 +179,14 @@ next available version number.
 
 ### Video player and paired subtitle editors
 
+The OCR Controls, Video Player, Generated Subtitle, My Subtitle, and Log
+panels can be moved by dragging their title bars. Use the title-bar detach
+and pin icons to float a panel or return it to the workspace. The close button hides a
+panel; use **View > Window** to show or hide it again. Drag the visible lines
+between docked panels to resize them.
+The layout tabs on the menu line select workspaces. OCR is available; Edit,
+Transcribe, and Translate are not yet available.
+
 The maximized main window keeps the OCR controls on the left. On the right,
 the selected video's player sits above two subtitle panes. Use **Play**, **Stop**,
 the seek bar, and volume control below the video. Selecting a video loads it
@@ -144,18 +194,62 @@ without starting playback; single-click the video to toggle play/pause. The
 currently active **My Subtitle** caption is overlaid on the video. The generated and
 personal subtitle cue rows, selection,
 and vertical scrolling stay aligned. **Generated subtitle** is read-only;
-select a row there and click **Copy >>** to copy its timing and caption into
-the matching personal subtitle row. Its corresponding OCR crop appears below the
-generated grid. The **My Subtitle** grid remains editable for caption
+select one or more rows and click **Populate ➤** to copy their timing and captions
+into the matching personal subtitle rows. Populated captions automatically
+receive the same RTL controls as the **RTL** button. The current row's OCR crop appears below the
+generated grid. Use the selection boxes or Ctrl-click/Shift-click to select
+captions in either pane; these boxes do not control deletion. **Process selected
+captions** reruns the configured OCR and optional AI processing for all selected
+generated captions. **Select bad captions** replaces the current selection with
+generated captions marked `OCR UNCERTAIN`, excluding rows marked with a red X in
+My Subtitle and rows whose My Subtitle text or timing differs from the generated
+caption. Automatic RTL controls and ASS timestamp rounding are ignored. It cannot
+identify unmarked OCR mistakes. Captions that remain uncertain, or whose ASS inline
+formatting cannot be preserved, are left unchanged and reported in the log
+while processing continues. Each successful result is saved and displayed as it
+finishes; stopping the run keeps completed captions. Selected-caption Surya runs
+use a smaller recognition batch to reduce memory use. If OCR still runs out of
+memory, processing stops and unchanged captions are listed in the log for retry.
+After a GUI run finishes or is stopped, Zimbo asks Ollama to unload the local
+AI model if that run used it. This also applies when closing during a run;
+failures are reported in the log. Other apps using the same model may need to
+reload it.
+Both targeted actions
+leave My Subtitle unchanged and are unavailable when training-data collection
+is enabled. If Surya cannot read a selected caption, Zimbo also tries a
+high-confidence Tesseract retry without the sampled color and accepts it only
+when a majority of at least three sampled frames agree. The **My Subtitle** grid remains editable for caption
 text and start/end times; the text editor below it edits the selected caption.
-Changes are staged in memory. Click **Save _my** to create or update the
+Select one or more included captions and click **RTL**, or click **RTL ALL**
+for every included caption, to add right-to-left Unicode controls using the
+same per-line approach as Subtitle Edit. Uncertain OCR captions appear in red.
+For ASS files, **Style** changes the font, colors, alignment, and margins for
+all subtitle styles. Inline ASS formatting can override these settings. The
+video overlay previews the selected style approximately; SRT editing remains
+available without ASS styling.
+Drag subtitle column borders to resize them; scroll horizontally when columns
+do not fit.
+Changes are staged in memory. Click **Save** to create or update the
 sibling file named `<generated-name>_my.srt` or
-`<generated-name>_my.ass`; the generated OCR output is never changed.
+`<generated-name>_my.ass`; saving does not change the generated OCR output.
+Use **File > Import My Subtitle** to replace the selected video's staged
+personal subtitle with an ASS or SRT file. SRT imports are converted to ASS
+after confirmation; timing is rounded to centiseconds and some SRT formatting
+may not be retained. Click **Save** to write the imported subtitle. If the
+video previously used `_my.srt`, it remains unchanged and the saved `_my.ass`
+becomes the active personal subtitle. A small format-preference file beside the
+generated subtitle remembers this choice.
+**File > Export My Subtitle** copies the saved personal subtitle in its
+existing format; unsaved editor changes are not included.
 Double-click a cue in either grid to seek to its start and play the video.
 Click the green check or red cross in the **My Subtitle** grid's **#** column to
 include or exclude a cue. Excluded cues remain visible as `[Deleted]` and are
 omitted only when you save. Click the cross again to restore the cue, or use
-**Copy >>** to restore the generated text.
+**Populate ➤** to restore the generated text.
+When an existing `_my` file is loaded or reloaded, generated cues missing from
+that file are marked as deleted; editing the file externally can also restore
+them. Newly generated cues arriving while the editor is open are staged for
+review and are not written to `_my` until you save.
 Use Ctrl-click or Shift-click to select multiple captions; the caption editor
 is disabled until exactly one is selected. **Toggle selected** toggles all
 selected captions.
@@ -276,6 +370,16 @@ For each video, `extract_subs.py`:
    neighboring lines/glossary) is ever sent to the LLM correction step -
    no image data is included in that request. The OpenAI *engine* (not the
    correction step) does see images, but only during the initial OCR pass.
+   If a Surya reading remains uncertain and subtitle strokes touch the bottom
+   of the crop, Zimbo retries with a temporarily taller crop, bounded by the
+   video frame. The saved crop is not changed. This retry uses at least three
+   frames and still requires agreement; if it fails, normal review applies.
+   When Hebrew exclamation marks are confused with a final `י`, a majority
+   can resolve the ambiguity only if an actual frame agrees with all voted
+   words; this special vote rejects other word conflicts.
+   If the highest-confidence reading in the winning Surya group remains
+   garbled, Zimbo checks the other readings in that group before giving up;
+   readings outside the majority group are not promoted.
 4. **Language selection**: the selected language (Hebrew or English) is
    passed to Tesseract and OpenAI. Surya has no per-call language hint, so
    its output is filtered by the selected script. Text that doesn't match
@@ -319,6 +423,9 @@ For each video, `extract_subs.py`:
    and continue after the last saved caption; resume is refused if its
    timestamp cannot be matched unambiguously to a detected segment. The run log also records
    each segment's OCR text and the source frame paths for visual review.
+   If OCR runs out of memory, free memory before resuming. Windows file locks
+   are retried briefly; if saving still fails, close applications holding the
+   generated subtitle and resume. Resume does not redo earlier uncertain lines.
 8. If enabled, runs the local-LLM correction pass over the finished
    entries (skipping flagged/uncertain lines entirely - there's nothing
    sane for the LLM to "correct" in text that already drifted to the

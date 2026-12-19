@@ -33,6 +33,7 @@ import shutil
 import sys
 
 from extract_subs import OCR_REVIEW_MARKER, read_ass, read_srt
+from subtitle_editor_io import strip_rtl_unicode_controls
 
 
 def parse_subtitle(path):
@@ -87,6 +88,7 @@ def build_dataset(training_data_dir, mapping, output_dir):
             included = 0
             skipped_flagged = 0
             for manifest_entry, (_, _, subtitle_text) in zip(manifest_entries, subtitle_entries):
+                subtitle_text = strip_rtl_unicode_controls(subtitle_text)
                 if subtitle_text.startswith(OCR_REVIEW_MARKER):
                     skipped_flagged += 1
                     continue

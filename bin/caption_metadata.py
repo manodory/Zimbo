@@ -53,6 +53,23 @@ def _write_json(path: Path, values: dict) -> None:
         raise
 
 
+def load_my_subtitle_format(subtitle_path: Path | str) -> str | None:
+    subtitle_path = Path(subtitle_path)
+    path = subtitle_path.with_name(f"{subtitle_path.name}.my-format.json")
+    if not path.is_file():
+        return None
+    values = json.loads(path.read_text(encoding="utf-8"))
+    if values != {"format_version": 1, "format": "ass"}:
+        raise ValueError(f"Invalid My Subtitle format metadata: {path}")
+    return "ass"
+
+
+def save_my_subtitle_format(subtitle_path: Path | str) -> None:
+    subtitle_path = Path(subtitle_path)
+    path = subtitle_path.with_name(f"{subtitle_path.name}.my-format.json")
+    _write_json(path, {"format_version": 1, "format": "ass"})
+
+
 def load_deleted_cues(
     project_root: Path | str,
     subtitle_path: Path | str,

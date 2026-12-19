@@ -5,10 +5,13 @@ from pathlib import Path
 
 from subtitle_editor_io import (
     align_fixed_entries,
+    fix_rtl_unicode_controls,
     insert_document_entry,
     read_document,
+    read_ass_style,
     sync_fixed,
     timestamp_to_seconds,
+    update_ass_style,
     write_document,
     write_staged_document,
 )
@@ -87,6 +90,54 @@ class SubtitleEditorIoTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "inline formatting"):
             write_document(path, [dict(document["entries"][0], text="Changed")])
+
+    def test_rtl_controls_are_per_line_and_idempotent(self):
+        fixed = fix_rtl_unicode_controls("English\u202b text\r\n\n\u200fHebrew\u202c")
+        self.assertEqual(fixed, "\u202bEnglish text\r\n\u202b\n\u202b\u200fHebrew\u202c")
+        self.assertEqual(fix_rtl_unicode_controls(fixed), fixed)
+
+    def test_staged_rtl_preserves_ass_inline_tags(self):
+        source = self.root / "source.ass"
+        target = self.root / "my.ass"
+        source.write_text(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,{\\i1}One{\\i0}\\NTwo\n",
+            encoding="utf-8",
+        )
+        document = read_document(source)
+        cue = dict(document["entries"][0], _source_index=0)
+        cue["text"] = fix_rtl_unicode_controls(cue["text"])
+        write_staged_document(document, target, [cue], expected_sha256=None)
+        self.assertIn("\u202b{\\i1}One{\\i0}\\N\u202bTwo", target.read_text(encoding="utf-8"))
+        self.assertEqual(read_document(target)["entries"][0]["text"], cue["text"])
+
+    def test_ass_styles_are_staged_for_all_styles_and_preserve_other_fields(self):
+        source = self.root / "source.ass"
+        target = self.root / "my.ass"
+        source.write_text(
+            "[Script Info]\nTitle: Kept\n[V4+ Styles]\n"
+            "Format: Name, Fontsize, Fontname, PrimaryColour, OutlineColour, Bold, Italic, Alignment, MarginL, MarginR, MarginV, Other\n"
+            "Style: Default,20,Arial,&H12FFFFFF,&H34000000,0,0,2,10,10,20,Keep\n"
+            "Style: Other,18,Arial,&H56AAAAAA,&H78000000,0,0,8,2,3,4,AlsoKeep\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,Caption\n",
+            encoding="utf-8",
+        )
+        original = source.read_bytes()
+        document = read_document(source)
+        style = read_ass_style(document)
+        style.update(fontname="Tahoma", fontsize=30, primarycolour="#112233",
+                     outlinecolour="#445566", alignment=9, marginv=40, bold=True)
+        staged = update_ass_style(document, style)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(target.exists())
+        self.assertEqual(read_ass_style(staged), style)
+        entries = [dict(document["entries"][0], _source_index=0)]
+        write_staged_document(staged, target, entries, expected_sha256=None)
+        saved = target.read_text(encoding="utf-8")
+        self.assertIn("Default,30,Tahoma,&H12332211,&H34665544,-1,0,9,10,10,40,Keep", saved)
+        self.assertIn("Other,30,Tahoma,&H56332211,&H78665544,-1,0,9,10,10,40,AlsoKeep", saved)
+        self.assertIn("Title: Kept", saved)
 
     def test_staged_ass_inserts_and_deletes_without_losing_source_styles(self):
         source = self.root / "source.ass"
@@ -281,6 +332,16 @@ class SubtitleEditorIoTests(unittest.TestCase):
             ["One", "[Deleted]", "Three"],
         )
         self.assertTrue(aligned[1]["_deleted"])
+
+    def test_alignment_prefers_the_closest_cue_when_starts_are_nearby(self):
+        generated = [
+            {"start": "00:00:01,000", "end": "00:00:01,300", "text": "Deleted"},
+            {"start": "00:00:01,500", "end": "00:00:02,000", "text": "Kept"},
+        ]
+        fixed = [dict(generated[1], _source_index=0)]
+        aligned = align_fixed_entries(generated, fixed, allow_missing=True)
+        self.assertIsNone(aligned[0].get("_source_index"))
+        self.assertEqual(aligned[1]["_source_index"], 0)
 
     def test_timestamp_to_seconds_handles_srt_and_ass(self):
         self.assertEqual(timestamp_to_seconds("00:01:02,500"), 62.5)
